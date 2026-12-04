@@ -413,7 +413,7 @@ impl DiffStatBackend for Session<'_> {
                 self.new_facts.set(true);
             }
             for id in super::super::diff::commit_ids(pairs) {
-                facts.touch(id);
+                facts.touch_tree(id);
             }
             result
         };

@@ -18,6 +18,8 @@ pub(crate) struct Facts {
     recency: HashMap<String, u64>,
     #[serde(default)]
     clock: u64,
+    #[serde(skip)]
+    active_trees: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -205,6 +207,19 @@ fn extend_missing<K: Eq + std::hash::Hash, V>(
     target.len().saturating_sub(before)
 }
 
+fn largest_fitting_prefix(mut upper: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let mut lower = 0;
+    while lower < upper {
+        let size = lower + (upper - lower).div_ceil(2);
+        if fits(size) {
+            lower = size;
+        } else {
+            upper = size.saturating_sub(1);
+        }
+    }
+    lower
+}
+
 impl Facts {
     /// Merge only facts identified by the same immutable compatibility key.
     /// Newly calculated answers take precedence; unchanged loaded answers may adopt a concurrent writer's update.
@@ -263,15 +278,22 @@ impl Facts {
         self.recency.insert(key.to_string(), self.clock);
     }
 
+    pub(crate) fn touch_tree(&mut self, key: &str) {
+        self.active_trees.insert(key.to_owned());
+        self.touch(key);
+    }
+
     /// Preserve graph answers before metadata and optional diff statistics.
-    pub(crate) fn fit(&mut self, limit: usize, fits: &dyn Fn(&Self) -> bool) {
+    pub(crate) fn fit(&mut self, limit: usize, fits: &dyn Fn(&Self) -> bool) -> usize {
         self.compact(limit);
         if fits(self) {
-            return;
+            return 0;
         }
-        if !self.diff.scopes.is_empty() {
-            self.fit_statistics(&fits);
-        }
+        let reclaimed = if self.diff.scopes.is_empty() {
+            0
+        } else {
+            self.fit_statistics(fits)
+        };
         while !fits(self) {
             if !self.diff.trees.is_empty() {
                 let tree_limit = self.diff.trees.len() / 2;
@@ -289,24 +311,85 @@ impl Facts {
                 self.compact(limit);
             }
         }
+        reclaimed
     }
 
-    fn fit_statistics(&mut self, fits: &impl Fn(&Self) -> bool) {
+    fn fit_statistics(&mut self, fits: &dyn Fn(&Self) -> bool) -> usize {
         let order = self.diff.ordered_pairs();
         let mut discarded = Vec::new();
-        let mut lower = 0;
-        let mut upper = order.len();
-        while lower < upper {
-            let size = lower + (upper - lower).div_ceil(2);
+        let retained = largest_fitting_prefix(order.len(), |size| {
             self.diff.resize_pairs(&order, &mut discarded, size);
-            if fits(self) {
-                lower = size;
-            } else {
-                upper = size.saturating_sub(1);
+            fits(self)
+        });
+        let active = self.diff.active.len();
+        if retained < active {
+            self.diff.resize_pairs(&order, &mut discarded, active);
+            let reclaimed = self.fit_inactive_trees(fits);
+            if reclaimed > 0 {
+                return reclaimed;
             }
         }
-        self.diff.resize_pairs(&order, &mut discarded, lower);
+        self.diff.resize_pairs(&order, &mut discarded, retained);
         self.diff.prune_active();
+        0
+    }
+
+    fn fit_inactive_trees(&mut self, fits: &dyn Fn(&Self) -> bool) -> usize {
+        let mut inactive: Vec<_> = self
+            .diff
+            .trees
+            .extract_if(|key, _| !self.active_trees.contains(key))
+            .map(|(key, tree)| {
+                let used = self.recency.get(&key).copied();
+                let other_fact = self.bases.contains_key(&key)
+                    || self.distances.contains_key(&key)
+                    || self.metadata.contains_key(&key);
+                let orphaned = if other_fact {
+                    None
+                } else {
+                    self.recency.remove(&key)
+                };
+                (used, key, tree, orphaned)
+            })
+            .collect();
+        if inactive.is_empty() {
+            return 0;
+        }
+        inactive.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
+
+        let mut current = 0usize;
+        let mut resize = |facts: &mut Self, size: usize| {
+            for (_, key, tree, orphaned) in inactive
+                .iter()
+                .take(current.max(size))
+                .skip(current.min(size))
+            {
+                if size < current {
+                    facts.diff.trees.remove(key);
+                    if orphaned.is_some() {
+                        facts.recency.remove(key);
+                    }
+                } else {
+                    facts.diff.trees.insert(key.clone(), tree.clone());
+                    if let Some(used) = orphaned {
+                        facts.recency.insert(key.clone(), *used);
+                    }
+                }
+            }
+            current = size;
+        };
+
+        // Keep all mapping history if removing it still cannot save the active comparisons.
+        if !fits(self) {
+            resize(self, inactive.len());
+            return 0;
+        }
+        let retained = largest_fitting_prefix(inactive.len(), |size| {
+            resize(self, size);
+            fits(self)
+        });
+        resize(self, retained);
+        inactive.len() - retained
     }
 
     pub(crate) fn compact(&mut self, limit: usize) {

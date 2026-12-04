@@ -304,7 +304,7 @@ fn admit_facts(facts: &mut Facts, key: &str) -> Option<Vec<u8>> {
     let encoded = std::cell::RefCell::new(None);
     let failure = std::cell::Cell::new(crate::cache::EncodingFailure::EntryBytes);
     let before = facts.metadata.len();
-    facts.fit(
+    let reclaimed = facts.fit(
         4096,
         &|value| match crate::cache::encoded_entry_checked(key, value) {
             Ok(bytes) => {
@@ -318,6 +318,9 @@ fn admit_facts(facts: &mut Facts, key: &str) -> Option<Vec<u8>> {
             }
         },
     );
+    if reclaimed > 0 {
+        crate::diagnostics::count("inactive_tree_mappings_evicted", reclaimed);
+    }
     if let Some(original) = &previous {
         report_evictions(original, &facts.diff, failure.get().reason());
     }

@@ -758,6 +758,76 @@ fn repeated_large_stack_top_edits_preserve_the_active_working_set() {
 }
 
 #[test]
+fn saturated_tree_history_does_not_force_unchanged_stack_diffs() {
+    use std::fmt::Write as _;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let repo = TestRepo::new();
+    let mut base = repo.commit("root");
+    let mut input = String::new();
+    for layer in 1..=71 {
+        let branch = format!("refs/heads/layer-{layer:02}");
+        writeln!(
+            input,
+            "commit {branch}\ncommitter Fixture <fixture@example.invalid> 1700000000 +0000\ndata 6\nlayer\nfrom {base}\nM 100644 inline path-{layer:02}\ndata 5\nline\n"
+        )
+        .expect("fixture record");
+        base = branch;
+    }
+    repo.command("git")
+        .args(["fast-import", "--quiet"])
+        .write_stdin(input)
+        .assert()
+        .success();
+    run(&repo, "gix", &["--no-diff-stat", "--no-cache-maintenance"]);
+
+    let file = repo.path().join(".git/git-ls/cache/v1/facts-gix.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).expect("facts entry"))
+            .expect("facts envelope");
+    let mut facts: serde_json::Value =
+        serde_json::from_str(envelope["payload"].as_str().expect("payload"))
+            .expect("facts payload");
+    for index in 1..=2253 {
+        let key = format!("{index:040x}");
+        facts["diff"]["trees"][&key] = serde_json::json!("f".repeat(40));
+        facts["recency"][&key] = serde_json::json!(index);
+    }
+    facts["clock"] = serde_json::json!(2253);
+    let history = "e".repeat(40);
+    facts["metadata"][&history] = serde_json::json!({
+        "oid": history,
+        "short_oid": "eeeeeee",
+        "subject": "",
+        "timestamp": 1_700_000_000,
+    });
+    envelope["payload"] = serde_json::json!(facts.to_string());
+    let padding = 1024 * 1024 - 4096 - envelope.to_string().len();
+    facts["metadata"][&history]["subject"] = serde_json::json!("x".repeat(padding));
+    let payload = facts.to_string();
+    let mut hasher = DefaultHasher::new();
+    payload.hash(&mut hasher);
+    envelope["checksum"] = serde_json::json!(hasher.finish());
+    envelope["payload"] = serde_json::json!(payload);
+    std::fs::write(file, envelope.to_string()).expect("saturated facts entry");
+
+    let options = ["-vv", "--no-cache-maintenance"];
+    let (output, seed) = run(&repo, "gix", &options);
+    assert!(seed.contains("diff_cache_misses=71"), "{seed}");
+    for _ in 0..2 {
+        let (warm, debug) = run(&repo, "gix", &options);
+        assert_eq!(warm, output);
+        assert!(debug.contains("perf cache=hit"), "{debug}");
+        assert!(debug.contains("diff_cache_hits=71"), "{debug}");
+        assert!(debug.contains("persistent_metadata_hits=72"), "{debug}");
+        assert!(!debug.contains("diff_discovery_tree_reads="), "{debug}");
+        assert!(!debug.contains("operation=subprocess_diff "), "{debug}");
+    }
+    assert!(seed.contains("inactive_tree_mappings_evicted="), "{seed}");
+    assert_eq!(output, run(&repo, "gix", &["-vv", "--no-cache"]).0);
+}
+
+#[test]
 fn incremental_orphan_layers_allow_regular_additions_and_deletions_without_rename_sources() {
     let repo = TestRepo::new();
     repo.commit("main root");

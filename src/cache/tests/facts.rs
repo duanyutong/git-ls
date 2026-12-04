@@ -246,6 +246,85 @@ fn byte_admission_preserves_requested_comparisons_and_tree_mappings() {
 }
 
 #[test]
+fn byte_admission_reclaims_only_the_inactive_mappings_needed_for_current_comparisons() {
+    let mut facts = statistics_fixture(4);
+    facts
+        .diff
+        .active
+        .extend([(1, "pair-0000".into()), (1, "pair-0001".into())]);
+    for key in [
+        "active",
+        "oldest",
+        "old",
+        "middle",
+        "newer",
+        "newest",
+        "without-recency",
+    ] {
+        facts.diff.trees.insert(key.into(), "t".repeat(500));
+    }
+    facts.touch_tree("active");
+    for key in ["oldest", "old", "middle", "newer", "newest"] {
+        facts.touch(key);
+    }
+    facts.bases.insert("oldest".into(), None);
+    facts
+        .metadata
+        .insert("middle".into(), CommitMeta::new("middle", 0, "subject"));
+
+    let mut target = facts.clone();
+    target
+        .diff
+        .scopes
+        .get_mut(&1)
+        .unwrap()
+        .values
+        .retain(|key, _| key == "pair-0000" || key == "pair-0001");
+    for key in ["without-recency", "oldest", "old", "middle", "newer"] {
+        target.diff.trees.remove(key);
+    }
+    target.recency.remove("old");
+    target.recency.remove("newer");
+    let bound = crate::cache::encoded_entry("key", &target).unwrap().len() + 20;
+
+    let checks = std::cell::Cell::new(0);
+    let reclaimed = facts.fit(4096, &|value| {
+        checks.set(checks.get() + 1);
+        crate::cache::encoded_entry("key", value).is_some_and(|bytes| bytes.len() <= bound)
+    });
+    assert_eq!(reclaimed, 5);
+    assert!(facts.same_answers(&target));
+    assert_eq!(facts.recency, target.recency);
+    assert_eq!(facts.diff.active, target.diff.active);
+    assert!(checks.get() <= 10, "{} envelope checks", checks.get());
+    let encoded = serde_json::to_value(&facts).unwrap();
+    assert!(encoded.get("active_trees").is_none());
+}
+
+#[test]
+fn an_oversized_active_set_keeps_history_and_uses_the_existing_comparison_fallback() {
+    let mut facts = statistics_fixture(3);
+    facts
+        .diff
+        .active
+        .extend([(1, "pair-0000".into()), (1, "pair-0001".into())]);
+    facts.diff.trees.insert("active".into(), "tree".into());
+    facts.diff.trees.insert("historical".into(), "tree".into());
+    facts.touch_tree("active");
+    facts.touch("historical");
+    let original = facts.clone();
+
+    assert_eq!(
+        facts.fit(4096, &|value| value.diff.scopes[&1].values.len() <= 1),
+        0
+    );
+    assert_eq!(facts.diff.scopes[&1].values.len(), 1);
+    assert_eq!(facts.diff.active, HashSet::from([(1, "pair-0001".into())]));
+    assert_eq!(facts.diff.trees, original.diff.trees);
+    assert_eq!(facts.recency, original.recency);
+}
+
+#[test]
 fn admission_uses_logarithmically_many_envelope_checks_and_bounded_partial_retention() {
     let mut facts = statistics_fixture(128);
     let full = serde_json::to_vec(&facts).unwrap().len();
