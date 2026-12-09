@@ -84,3 +84,21 @@ fn upstream_identity_and_target_participate_in_snapshot_compatibility() {
     inputs.upstreams.get_mut("main").unwrap().name = "upstream/trunk".into();
     assert_ne!(key.snapshot(&inputs), original);
 }
+
+#[test]
+fn native_numeric_compatibility_leaves_the_legacy_graph_key_available() {
+    let legacy = super::FactsKey::new(
+        super::BackendSemantics::Gix,
+        std::path::Path::new("/fixture"),
+        "sha1",
+        &[],
+    );
+    let native = legacy.with_native_statistics();
+    assert_ne!(legacy.encode(), native.encode());
+    assert!(
+        native
+            .encode()
+            .expect("native key")
+            .contains("native-proof")
+    );
+}

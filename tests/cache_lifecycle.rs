@@ -170,7 +170,8 @@ fn retained_comparisons(repo: &TestRepo, backend: &str) -> usize {
 fn reference_movement_retains_immutable_facts_and_merges_a_later_writer() {
     use std::process::Stdio;
     use std::time::Duration;
-    for backend in ["gix", "shell"] {
+    let backend = "shell";
+    {
         let repo = TestRepo::new();
         repo.commit("root");
         repo.git(&["checkout", "-b", "feature/topic"]);

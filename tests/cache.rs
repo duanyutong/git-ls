@@ -37,7 +37,11 @@ fn repeats_reuse_analysis_and_presentation_remains_live() {
         let facts = repo
             .path()
             .join(".git/git-ls/cache/v1")
-            .join(format!("facts-{backend}.json"));
+            .join(if backend == "gix" {
+                "facts-gix-native-v1.json"
+            } else {
+                "facts-shell.json"
+            });
         let entry: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(facts).expect("published facts"))
                 .expect("cache envelope");
@@ -47,6 +51,7 @@ fn repeats_reuse_analysis_and_presentation_remains_live() {
         assert_eq!(compatibility["analysis"], "analysis-10");
         assert_eq!(compatibility["backend"], backend);
         assert_eq!(compatibility["object_format"], "sha1");
+        assert_eq!(compatibility["numeric"].is_string(), backend == "gix");
         for order in ["newest", "oldest"] {
             for verbosity in ["0", "1", "2"] {
                 for layout in ["inline", "columns"] {
@@ -291,7 +296,7 @@ fn shallow_linked_worktrees_reuse_topology_and_keep_live_markers() {
 
 #[cfg(unix)]
 #[test]
-fn boundary_changes_during_analysis_prevent_cache_publication() {
+fn boundary_changes_during_shell_analysis_prevent_cache_publication() {
     use std::os::unix::fs::PermissionsExt;
 
     let repo = fixture();
@@ -324,7 +329,7 @@ exec "$LS_TEST_REAL_GIT" "$@"
     )
     .expect("wrapper PATH");
 
-    for backend in ["gix", "shell"] {
+    {
         std::fs::write(&shallow, format!("{root}\n")).expect("initial boundary");
         let output = repo
             .command(assert_cmd::cargo::cargo_bin!("git-ls"))
@@ -334,7 +339,7 @@ exec "$LS_TEST_REAL_GIT" "$@"
             .env("LS_TEST_BOUNDARY", &topic)
             .args([
                 "--backend",
-                backend,
+                "shell",
                 "--debug",
                 "--color",
                 "never",

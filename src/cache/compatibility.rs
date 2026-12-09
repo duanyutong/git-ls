@@ -17,13 +17,15 @@ pub(crate) enum BackendSemantics {
     Shell,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub(crate) struct FactsKey<'a> {
     analysis: &'static str,
     backend: BackendSemantics,
     object_format: &'a str,
     repository: &'a Path,
     shallow_boundary: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    numeric: Option<&'static str>,
 }
 
 impl<'a> FactsKey<'a> {
@@ -39,11 +41,19 @@ impl<'a> FactsKey<'a> {
             object_format,
             repository,
             shallow_boundary,
+            numeric: None,
         }
     }
 
     pub(crate) fn encode(&self) -> Option<String> {
         serde_json::to_string(self).ok()
+    }
+
+    pub(crate) const fn with_native_statistics(self) -> Self {
+        Self {
+            numeric: Some("gix-0.91-native-proof-1"),
+            ..self
+        }
     }
 
     pub(crate) fn snapshot(&self, inputs: &Inputs) -> Option<String> {

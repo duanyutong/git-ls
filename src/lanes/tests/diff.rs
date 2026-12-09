@@ -30,6 +30,7 @@ impl DiffStatBackend for Statistics {
             return Err(GitLsError::TestFixture("diff failed".into()));
         }
         Ok(DiffBatch {
+            observed: None,
             stats: if self.wrong_count {
                 Vec::new()
             } else {

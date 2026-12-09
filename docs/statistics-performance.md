@@ -72,7 +72,7 @@ Topology continues to use its independent captured branch and upstream inputs.
 | Unclassified settings | Revalidated. | Unknown dependencies remain conservative. |
 
 Changes in effective attributes retain their independent path-specific invalidation.
-The comparison continues to pass --no-ext-diff, --no-textconv, --find-renames, --no-relative and --no-color explicitly.
+The shell comparison passes `--no-ext-diff`, `--no-textconv`, `--find-renames`, `--no-relative` and `--no-color`, while Gix uses native tree and blob comparisons with its configured rewrite rules.
 
 ## Dependency storage
 

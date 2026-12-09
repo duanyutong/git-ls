@@ -20,6 +20,8 @@ impl GixBackend {
     pub(super) fn effective_parents(&self, id: Oid, mut parents: Vec<Oid>) -> Vec<Oid> {
         if self.shallow.contains(&id) {
             parents.clear();
+        } else if let Some(graft) = self.grafts.get(&id) {
+            parents.clone_from(graft);
         }
         parents
     }
@@ -31,7 +33,7 @@ impl GixBackend {
         }
     }
 
-    fn parents(&self, id: Oid) -> Result<Vec<Oid>> {
+    pub(super) fn parents(&self, id: Oid) -> Result<Vec<Oid>> {
         if let Some(parents) = self.parents.borrow().get(&id) {
             crate::diagnostics::count("parent_cache_hits", 1);
             return Ok(parents.clone());
@@ -41,7 +43,8 @@ impl GixBackend {
             .repo
             .find_commit(id)
             .map_err(|error| GitLsError::gix("read parents", error))?;
-        let parents: Vec<_> = commit.parent_ids().map(gix::Id::detach).collect();
+        let parents =
+            self.effective_parents(id, commit.parent_ids().map(gix::Id::detach).collect());
         self.remember_parents(id, &parents);
         Ok(parents)
     }
@@ -58,36 +61,47 @@ impl GixBackend {
         let mut vertices = 0;
         let mut edges = 0;
         let mut retained = Some(Vec::new());
+        let mut add = |id, parents: Vec<Oid>| {
+            vertices += 1;
+            edges += parents.len();
+            if let Some(nodes) = retained.as_mut() {
+                if nodes.len() < PARENT_CACHE_LIMIT {
+                    nodes.push((id, parents.clone()));
+                } else {
+                    retained = None;
+                }
+            }
+            if candidates.contains(&id) {
+                unmerged.insert(id);
+            }
+            intermediate.extend(
+                parents
+                    .iter()
+                    .filter(|parent| candidates.contains(*parent))
+                    .copied(),
+            );
+        };
         if !candidates.is_empty() {
-            let walk = self
-                .repo
-                .rev_walk(candidates.iter().copied())
-                .with_hidden([main_id])
-                .all()
-                .map_err(|error| GitLsError::gix("select branch tips", error))?;
-            for info in walk {
-                let info = info.map_err(|error| GitLsError::gix("read selection graph", error))?;
-                vertices += 1;
-                let parents = self.effective_parents(info.id, info.parent_ids.into_vec());
-                edges += parents.len();
-                self.remember_parents(info.id, &parents);
-                if let Some(nodes) = retained.as_mut() {
-                    if nodes.len() < PARENT_CACHE_LIMIT {
-                        nodes.push((info.id, parents.clone()));
-                    } else {
-                        // A partial range cannot prove which edges are boundaries.
-                        retained = None;
-                    }
+            if self.grafts.is_empty() {
+                let walk = self
+                    .repo
+                    .rev_walk(candidates.iter().copied())
+                    .with_hidden([main_id])
+                    .all()
+                    .map_err(|error| GitLsError::gix("select branch tips", error))?;
+                for info in walk {
+                    let info =
+                        info.map_err(|error| GitLsError::gix("read selection graph", error))?;
+                    let parents = self.effective_parents(info.id, info.parent_ids.into_vec());
+                    self.remember_parents(info.id, &parents);
+                    add(info.id, parents);
                 }
-                if candidates.contains(&info.id) {
-                    unmerged.insert(info.id);
+            } else {
+                for (id, parents) in
+                    self.grafted_range(candidates.iter().copied(), Some(main_id), false)?
+                {
+                    add(id, parents);
                 }
-                intermediate.extend(
-                    parents
-                        .iter()
-                        .filter(|parent| candidates.contains(*parent))
-                        .copied(),
-                );
             }
         }
         let proven = retained
@@ -136,10 +150,11 @@ impl GixBackend {
         if wanted.is_empty() {
             return Ok(HashMap::new());
         }
-        if self
-            .repo
-            .is_shallow()
-            .map_err(|source| GitLsError::gix("read shallow boundary", source))?
+        if !self.grafts.is_empty()
+            || self
+                .repo
+                .is_shallow()
+                .map_err(|source| GitLsError::gix("read shallow boundary", source))?
         {
             return self.dag_distances(main, bases, &ids);
         }
@@ -185,27 +200,36 @@ impl GixBackend {
         let mut boundary = ids.first().copied();
         for id in ids.iter().skip(1) {
             let Some(previous) = boundary else { break };
-            let common = self
-                .repo
-                .merge_bases_many(previous, &[*id])
-                .map_err(|error| GitLsError::gix("find common distance boundary", error))?;
-            boundary = common.first().map(|id| id.detach());
+            boundary = if self.grafts.is_empty() {
+                self.repo
+                    .merge_bases_many(previous, &[*id])
+                    .map_err(|error| GitLsError::gix("find common distance boundary", error))?
+                    .first()
+                    .map(|id| id.detach())
+            } else {
+                self.grafted_merge_base(previous, *id)?
+            };
         }
         let main_id = Self::object_id(main)?;
-        let mut walk = self.repo.rev_walk([main_id]);
-        if let Some(boundary) = boundary {
-            walk = walk.with_hidden([boundary]);
-        }
-        let mut nodes = Vec::new();
-        for info in walk
-            .all()
-            .map_err(|error| GitLsError::gix("walk main history", error))?
-        {
-            let info = info.map_err(|error| GitLsError::gix("read main history", error))?;
-            let parents = self.effective_parents(info.id, info.parent_ids.into_vec());
-            self.remember_parents(info.id, &parents);
-            nodes.push((info.id, parents));
-        }
+        let nodes = if self.grafts.is_empty() {
+            let mut walk = self.repo.rev_walk([main_id]);
+            if let Some(boundary) = boundary {
+                walk = walk.with_hidden([boundary]);
+            }
+            let mut nodes = Vec::new();
+            for info in walk
+                .all()
+                .map_err(|error| GitLsError::gix("walk main history", error))?
+            {
+                let info = info.map_err(|error| GitLsError::gix("read main history", error))?;
+                let parents = self.effective_parents(info.id, info.parent_ids.into_vec());
+                self.remember_parents(info.id, &parents);
+                nodes.push((info.id, parents));
+            }
+            nodes
+        } else {
+            self.grafted_range([main_id], boundary, false)?
+        };
         crate::diagnostics::count("main_vertices", nodes.len());
         crate::diagnostics::event(format_args!(
             "main_distance_strategy=dag bases={}",

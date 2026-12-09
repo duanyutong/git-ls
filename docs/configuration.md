@@ -50,7 +50,7 @@ The first layer is compared with its main-history base; an unrelated history is 
 Intermediate edits within a layer are not accumulated separately.
 Counts include changed text files, recognise renames, and exclude binary line counts.
 External diff commands and text-conversion drivers are disabled.
-Both repository backends delegate the diff calculation to Git, preserving its attribute-based text and binary classification.
+The default `gix` backend computes native line counts for speed, while `--backend shell` uses Git’s counts for comparison with GitHub pull requests over the same revisions and diff settings.
 Diffs are acquired only when requested, independently of terminal width; validated cached statistics may satisfy that request.
 
 Additions use the terminal's standard ANSI green and deletions use standard ANSI red, independently of the graph palette.
@@ -97,7 +97,7 @@ Configuration or references which change during computation prevent publication.
 
 Persistent reuse is bypassed for branchless selections, hidden selections, shallow repositories, replacements, grafts, alternate object stores, partial clones, and unsupported graph-related environment overrides.
 These modes continue to use the optimised uncached algorithms.
-When replacement refs, grafts or their environment overrides are present, native selection delegates to the Git subprocess backend to preserve Git's graph interpretation.
+Native selection honours replacement refs, grafts and their environment overrides when interpreting the graph.
 Debug output identifies the effective backend.
 The native backend retains at most 65,536 application parent records per invocation; this limit is separate from Git's or gix's internal object caches.
 

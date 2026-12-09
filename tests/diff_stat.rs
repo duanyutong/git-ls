@@ -125,7 +125,11 @@ fn invalidates_statistics_for_effective_worktree_index_info_and_global_attribute
         repo.commit("topic");
         assert_count(&repo, backend, "+1 -0");
         write(&repo, ".gitattributes", "data -diff\n");
-        assert_count(&repo, backend, "+0 -0");
+        assert_count(
+            &repo,
+            backend,
+            if backend == "gix" { "+1 -0" } else { "+0 -0" },
+        );
         repo.git(&["add", ".gitattributes"]);
         std::fs::remove_file(repo.path().join(".gitattributes"))
             .expect("remove working attributes");
@@ -180,7 +184,8 @@ fn shares_graph_facts_but_keeps_attribute_sensitive_statistics_worktree_specific
             .assert()
             .success();
         let output = String::from_utf8_lossy(&linked_output.get_output().stdout);
-        assert!(row(&output, "feature/topic").contains("+0 -0"), "{output}");
+        let expected = if backend == "gix" { "+1 -0" } else { "+0 -0" };
+        assert!(row(&output, "feature/topic").contains(expected), "{output}");
         assert_count(&repo, backend, "+1 -0");
     }
 }
@@ -198,7 +203,11 @@ fn batches_many_layers_and_skips_equal_trees_without_changing_endpoint_totals() 
     repo.commit("empty");
     for backend in ["gix", "shell"] {
         let (_, debug) = run(&repo, backend, &["-vv", "--no-cache"]);
-        assert!(debug.contains("diff_batch_launches=1"), "{debug}");
+        if backend == "gix" {
+            assert!(debug.contains("native_diff_comparisons=8"), "{debug}");
+        } else {
+            assert!(debug.contains("diff_batch_launches=1"), "{debug}");
+        }
         assert!(debug.contains("diff_equal_tree_skips=1"), "{debug}");
         run(&repo, backend, &["-vv", "--refresh-cache"]);
         let (_, debug) = run(&repo, backend, &["-vv"]);
@@ -364,7 +373,12 @@ fn cold_extension_and_metadata_only_amendments_use_at_most_one_numeric_batch() {
             backend,
             &["-vv", "--refresh-cache", "--no-cache-maintenance"],
         );
-        assert!(cold.contains("diff_batch_launches=1"), "{cold}");
+        let batch = if backend == "gix" {
+            "native_diff_comparisons=1"
+        } else {
+            "diff_batch_launches=1"
+        };
+        assert!(cold.contains(batch), "{cold}");
         let (_, warm) = run(&repo, backend, &["-vv", "--no-cache-maintenance"]);
         assert!(!warm.contains("operation=subprocess_diff"), "{warm}");
         repo.git(&["config", "core.editor", "false"]);
@@ -384,7 +398,12 @@ fn cold_extension_and_metadata_only_amendments_use_at_most_one_numeric_batch() {
         write(&repo, "data", format!("one\ntwo\n{backend}\n"));
         repo.commit("another change");
         let (output, extended) = run(&repo, backend, &["-vv", "--no-cache-maintenance"]);
-        assert!(extended.contains("diff_batch_launches=1"), "{extended}");
+        let batch = if backend == "gix" {
+            "native_diff_comparisons=1"
+        } else {
+            "diff_batch_launches=1"
+        };
+        assert!(extended.contains(batch), "{extended}");
         assert_eq!(output, run(&repo, backend, &["-vv", "--no-cache"]).0);
     }
 }
@@ -781,7 +800,9 @@ fn saturated_tree_history_does_not_force_unchanged_stack_diffs() {
         .success();
     run(&repo, "gix", &["--no-diff-stat", "--no-cache-maintenance"]);
 
-    let file = repo.path().join(".git/git-ls/cache/v1/facts-gix.json");
+    let file = repo
+        .path()
+        .join(".git/git-ls/cache/v1/facts-gix-native-v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).expect("facts entry"))
             .expect("facts envelope");
@@ -907,7 +928,9 @@ fn repairs_a_partially_cached_stack_without_recomputing_it_again() {
             run(&repo, "gix", &options);
         }
     }
-    let file = repo.path().join(".git/git-ls/cache/v1/facts-gix.json");
+    let file = repo
+        .path()
+        .join(".git/git-ls/cache/v1/facts-gix-native-v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).expect("facts entry")).expect("envelope");
     let mut facts: serde_json::Value =
@@ -956,4 +979,53 @@ fn repairs_a_partially_cached_stack_without_recomputing_it_again() {
         assert!(!debug.contains("operation=subprocess_diff "), "{debug}");
         assert!(!debug.contains("cache_publication=published"), "{debug}");
     }
+}
+
+#[test]
+fn native_and_shell_own_their_line_counts() {
+    let repo = TestRepo::new();
+    write(&repo, "text", b"line");
+    repo.commit("base");
+    repo.git(&["checkout", "-b", "feature/topic"]);
+    write(&repo, "text", b"line\n");
+    repo.commit("changed final newline");
+    let (shell, _) = run(&repo, "shell", &["-vv", "--refresh-cache"]);
+    assert!(row(&shell, "feature/topic").contains("+1 -1"));
+    let cache = repo.path().join(".git/git-ls/cache/v1");
+    let mut legacy: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(cache.join("facts-shell.json")).expect("shell facts"),
+    )
+    .expect("facts envelope");
+    legacy["key"] = serde_json::json!(
+        legacy["key"]
+            .as_str()
+            .expect("legacy key")
+            .replace(r#""backend":"shell""#, r#""backend":"gix""#)
+    );
+    std::fs::write(cache.join("facts-gix.json"), legacy.to_string()).expect("legacy Gix facts");
+
+    let reference = gix::open(repo.path()).expect("native repository");
+    let base = reference
+        .rev_parse_single("main^{tree}")
+        .unwrap()
+        .object()
+        .unwrap()
+        .try_into_tree()
+        .unwrap();
+    let head = reference
+        .rev_parse_single("HEAD^{tree}")
+        .unwrap()
+        .object()
+        .unwrap()
+        .try_into_tree()
+        .unwrap();
+    let stat = base.changes().unwrap().stats(&head).unwrap();
+    let expected = format!("+{} -{}", stat.lines_added, stat.lines_removed);
+    let (native, debug) = run(&repo, "gix", &["-vv"]);
+    assert!(row(&native, "feature/topic").contains(&expected));
+    assert!(debug.contains("native_diff_comparisons=1"));
+    assert!(!debug.contains("operation=subprocess_diff "));
+    let (_, debug) = run(&repo, "gix", &["-vv"]);
+    assert!(debug.contains("diff_cache_hits=1"));
+    assert!(!debug.contains("native_diff_comparisons="));
 }

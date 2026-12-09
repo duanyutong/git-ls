@@ -53,12 +53,7 @@ fn altered_parentage_uses_git_graph_semantics_in_both_backends() {
         let (native, debug) = output(&repo, "gix");
         assert_eq!(native, expected);
         assert!(native.contains("orphaned"));
-        assert!(
-            debug.contains(
-                "backend_fallback requested=gix effective=shell reason=graph_interpretation"
-            ),
-            "{debug}"
-        );
+        assert!(!debug.contains("operation=subprocess_diff "), "{debug}");
         assert!(debug.contains("cache=bypass"), "{debug}");
     }
 }
@@ -136,7 +131,35 @@ fn graph_environment_overrides_preserve_git_parentage() {
         let (actual, debug) = execute("gix");
         assert_eq!(actual, expected);
         assert_eq!(actual.contains("orphaned"), mode != "disabled_replacements");
-        assert!(debug.contains("effective=shell"), "{debug}");
+        assert!(!debug.contains("operation=subprocess_diff "), "{debug}");
         assert!(debug.contains("cache=bypass"));
     }
+}
+
+#[test]
+fn native_graph_applies_added_graft_edges_and_replacement_blob_chains() {
+    let repo = fixture();
+    let main = repo.git(&["rev-parse", "main"]);
+    let orphan = repo.git(&["rev-parse", "topic"]);
+    std::fs::create_dir_all(repo.path().join(".git/info")).unwrap();
+    std::fs::write(
+        repo.path().join(".git/info/grafts"),
+        format!("{orphan} {main}\n"),
+    )
+    .unwrap();
+    assert_eq!(output(&repo, "gix").0, output(&repo, "shell").0);
+
+    std::fs::write(repo.path().join("data"), "initial\n").unwrap();
+    repo.commit("count the effective blob");
+    let original = repo.git(&["rev-parse", "topic:data"]);
+    std::fs::write(repo.path().join("middle"), "first\nsecond\n").unwrap();
+    std::fs::write(repo.path().join("last"), "first\nsecond\nthird\n").unwrap();
+    let middle = repo.git(&["hash-object", "-w", "middle"]);
+    let last = repo.git(&["hash-object", "-w", "last"]);
+    repo.git(&["replace", &original, &middle]);
+    repo.git(&["replace", &middle, &last]);
+    let (native, debug) = output(&repo, "gix");
+    assert!(native.contains("+3 -0"), "{native}");
+    assert_eq!(native.replace("+3 -0", "+1 -0"), output(&repo, "shell").0);
+    assert!(!debug.contains("operation=subprocess_diff "));
 }

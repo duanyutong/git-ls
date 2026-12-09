@@ -418,6 +418,34 @@ fn revalidate_publication(
     validity
 }
 
+fn facts_identity(backend: Backend, compatibility: FactsKey<'_>) -> Option<(&'static str, String)> {
+    match backend {
+        Backend::Gix => Some((
+            "facts-gix-native-v1.json",
+            compatibility.with_native_statistics().encode()?,
+        )),
+        Backend::Shell => Some(("facts-shell.json", compatibility.encode()?)),
+    }
+}
+
+fn read_facts(store: &Store, name: &str, key: &str, legacy_key: &str, refresh: bool) -> Facts {
+    if refresh {
+        return Facts::default();
+    }
+    store
+        .read(name, key)
+        .or_else(|| {
+            if name == "facts-gix-native-v1.json" {
+                let mut legacy: Facts = store.read("facts-gix.json", legacy_key)?;
+                legacy.diff.scopes.clear();
+                Some(legacy)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
 pub(super) fn execute_cached<W: Write>(
     raw: &Args,
     args: &RuntimeOptions,
@@ -443,26 +471,26 @@ pub(super) fn execute_cached<W: Write>(
         &context.object_format,
         &context.shallow_boundary,
     );
-    let Some((facts_key, key)) = compatibility.encode().zip(compatibility.snapshot(&inputs)) else {
+    let Some(((legacy_facts_key, key), (facts_name, facts_key))) = compatibility
+        .encode()
+        .zip(compatibility.snapshot(&inputs))
+        .zip(facts_identity(args.backend, compatibility))
+    else {
         crate::diagnostics::event(format_args!("cache=bypass reason=unrepresentable_key"));
         return execute(args, git, stdout, environment);
     };
     let name = Store::snapshot_name(&key);
-    let facts_name = match args.backend {
-        Backend::Gix => "facts-gix.json",
-        Backend::Shell => "facts-shell.json",
-    };
-    let snapshot: Option<Snapshot> = if raw.refresh_cache {
-        None
-    } else {
-        store.read(&name, &key)
-    };
+    let snapshot: Option<Snapshot> = (!raw.refresh_cache)
+        .then(|| store.read(&name, &key))
+        .flatten();
     let topology_hit = snapshot.is_some();
-    let facts: Facts = if raw.refresh_cache {
-        Facts::default()
-    } else {
-        store.read(facts_name, &facts_key).unwrap_or_default()
-    };
+    let facts = read_facts(
+        &store,
+        facts_name,
+        &facts_key,
+        &legacy_facts_key,
+        raw.refresh_cache,
+    );
     let original_facts = facts.clone();
     let session = Session::with_facts(git, inputs.clone(), facts);
     let (main_oid, repository) = mainline_repository(&session, &main_name, &local_oid)?;

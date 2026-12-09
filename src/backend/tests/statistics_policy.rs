@@ -19,6 +19,7 @@ fn records_without_dependency_proofs_are_neither_reused_nor_admitted() {
     };
     let context = DiffContext::uniform(1);
     let batch = DiffBatch {
+        observed: None,
         stats: vec![DiffStat::default()],
         paths: Vec::new(),
     };
@@ -74,4 +75,47 @@ fn unselected_comparisons_cannot_use_incremental_correction() {
             .incremental_statistics(&[current], &selection, &DiffContext::uniform(1))
             .is_none()
     );
+}
+
+#[test]
+fn native_proofs_cover_each_comparison_independently() {
+    let first = DiffPair {
+        base: None,
+        head: "first".into(),
+    };
+    let second = DiffPair {
+        base: None,
+        head: "second".into(),
+    };
+    let requested = [first, second];
+    let paired = HashMap::from([
+        (requested[0].key(), Rc::new(vec!["alpha".to_string()])),
+        (requested[1].key(), Rc::new(vec!["beta".to_string()])),
+    ]);
+    let selection = StatisticsSelection {
+        dependencies: &paired,
+        pairs: requested.to_vec(),
+        paths: vec!["alpha".into(), "beta".into()],
+        all_paths: BTreeSet::from(["alpha", "beta"]),
+    };
+    let mut batch = DiffBatch {
+        observed: Some(vec![vec!["alpha".into()], vec!["beta".into()]]),
+        ..DiffBatch::default()
+    };
+    assert!(covers_dependencies(&batch, &requested, &selection));
+    assert!(!covers_dependencies(&batch, &requested[..1], &selection));
+    batch.observed = Some(vec![
+        vec!["alpha".into(), "beta".into()],
+        vec!["beta".into()],
+    ]);
+    assert!(!covers_dependencies(&batch, &requested, &selection));
+    let other = DiffPair {
+        base: None,
+        head: "other".into(),
+    };
+    assert!(!covers_dependencies(
+        &batch,
+        &[other, requested[1].clone()],
+        &selection
+    ));
 }

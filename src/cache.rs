@@ -312,6 +312,7 @@ impl Store {
         }
         for name in [
             "facts-gix.json",
+            "facts-gix-native-v1.json",
             "facts-shell.json",
             "publication.tmp",
             "maintenance-state.json",

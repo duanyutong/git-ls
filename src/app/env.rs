@@ -49,20 +49,7 @@ pub fn run_from_env() -> Result<()> {
                     let _span = crate::diagnostics::stage("backend_open");
                     GixBackend::discover(config_git)?
                 };
-                if git.requires_shell_graph()? {
-                    crate::diagnostics::event(format_args!(
-                        "backend_fallback requested=gix effective=shell reason=graph_interpretation"
-                    ));
-                    execute_cached(
-                        &raw,
-                        &args,
-                        &ProcessGit::default(),
-                        &mut stdout,
-                        environment,
-                    )
-                } else {
-                    execute_cached(&raw, &args, &git, &mut stdout, environment)
-                }
+                execute_cached(&raw, &args, &git, &mut stdout, environment)
             }
             Backend::Shell => {
                 let git = config_git;

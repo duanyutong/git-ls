@@ -20,6 +20,8 @@ confidence-threshold = 0.8
 multiple-versions = "deny"
 wildcards = "deny"
 skip = [
+  # DashMap in the native diff dependency graph requires hashbrown 0.14.
+  { name = "hashbrown", version = "0.14.5" },
   # gix-pack uses clru, which requires hashbrown 0.16; other dependencies use 0.17.
   { name = "hashbrown", version = "0.16.1" },
   # Prodash uses parking_lot 0.12, while the upgraded object store uses 0.13.

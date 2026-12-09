@@ -90,6 +90,7 @@ impl Session<'_> {
         };
         crate::diagnostics::count("diff_incremental_reuses", 1);
         Some(DiffBatch {
+            observed: None,
             stats: vec![stat],
             paths: batch.paths,
         })

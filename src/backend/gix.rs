@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 mod diff;
+mod grafts;
 mod graph;
+mod native;
 
 use gix::bstr::ByteSlice as _;
 
@@ -17,15 +19,16 @@ use super::traits::{
     RepositoryStateBackend,
 };
 
-/// Repository backend that uses `gix` for native Git data and shells out only
-/// for `git-branchless` revsets and Git's attribute-aware diff statistics.
+/// Native Git repository access with external `git-branchless` queries for its revset language.
 pub(crate) struct GixBackend {
     repo: gix::Repository,
     command: ProcessGit,
+    native_context: RefCell<Option<native::Context>>,
     parents: RefCell<HashMap<gix::ObjectId, Vec<gix::ObjectId>>>,
     selection: RefCell<Option<graph::TipAnalysis>>,
     summaries: RefCell<Option<super::graph::LinearPaths<gix::ObjectId>>>,
     shallow: HashSet<gix::ObjectId>,
+    grafts: grafts::ParentOverrides,
 }
 
 impl GixBackend {
@@ -38,6 +41,8 @@ impl GixBackend {
     pub(crate) fn discover_from(directory: impl AsRef<std::path::Path>) -> Result<Self> {
         let mut repo = gix::discover_with_environment_overrides(directory)
             .map_err(|source| GitLsError::gix("discover repository", source))?;
+        grafts::resolve_replacements(&mut repo)?;
+        let grafts = grafts::read(&repo)?;
         repo.object_cache_size_if_unset(4 * 1024 * 1024);
         let shallow = repo
             .shallow_commits()
@@ -46,30 +51,13 @@ impl GixBackend {
         Ok(Self {
             repo,
             shallow,
+            grafts,
             command: ProcessGit::default(),
+            native_context: RefCell::default(),
             parents: RefCell::default(),
             selection: RefCell::default(),
             summaries: RefCell::default(),
         })
-    }
-
-    pub(crate) fn requires_shell_graph(&self) -> Result<bool> {
-        if self.repo.common_dir().join("info/grafts").exists()
-            || std::env::var_os("GIT_GRAFT_FILE").is_some()
-            || std::env::var_os("GIT_REPLACE_REF_BASE").is_some()
-        {
-            return Ok(true);
-        }
-        Ok(self
-            .repo
-            .references()
-            .map_err(|source| GitLsError::gix("open replacement references", source))?
-            .prefixed("refs/replace/")
-            .map_err(|source| GitLsError::gix("iterate replacement references", source))?
-            .next()
-            .transpose()
-            .map_err(|source| GitLsError::gix("read replacement reference", source))?
-            .is_some())
     }
 
     pub(super) fn object_id(oid: &str) -> Result<gix::ObjectId> {
@@ -128,26 +116,32 @@ impl BranchlessQueries for GixBackend {
 
 impl DiffStatBackend for GixBackend {
     fn diff_stats(&self, pairs: &[super::DiffPair]) -> Result<super::DiffBatch> {
-        let mut trees = HashMap::new();
-        for id in super::diff::commit_ids(pairs) {
-            let commit = self
-                .repo
-                .find_commit(Self::object_id(id)?)
-                .map_err(|error| GitLsError::gix("find diff endpoint", error))?;
-            let tree = commit
-                .tree_id()
-                .map_err(|error| GitLsError::gix("read endpoint tree", error))?;
-            trees.insert(id.to_string(), tree.detach().to_string());
-        }
-        super::diff::diff_with_trees(&self.command, pairs, &trees)
+        let trees = self
+            .diff_tree_pairs(pairs, &mut HashMap::new())?
+            .unwrap_or_default();
+        self.native_stats(&trees, None)
     }
 
     fn diff_context(&self, paths: &[String]) -> Option<u64> {
-        super::GitCommand::diff_context(&self.command, paths)
+        self.diff_snapshot(paths)
+            .map(|context| crate::cache::hash(&(context.scope, context.fingerprint(paths))))
     }
 
     fn diff_snapshot<'a>(&self, paths: &'a [String]) -> Option<super::DiffContext<'a>> {
-        super::GitCommand::diff_snapshot(&self.command, paths)
+        let _perf = crate::diagnostics::stage("diff_context");
+        if paths.iter().any(|path| path.contains('\u{fffd}')) {
+            return None;
+        }
+        let mut context = self.native_context.borrow_mut();
+        let fresh;
+        let repo = if context.is_none() {
+            &self.repo
+        } else {
+            fresh = gix::discover_with_environment_overrides(self.repo.current_dir()).ok()?;
+            &fresh
+        };
+        *context = native::Context::open(repo).ok();
+        context.as_ref()?.snapshot(repo, paths)
     }
 
     fn diff_tree_pairs(
@@ -202,12 +196,15 @@ impl DiffStatBackend for GixBackend {
             ));
             return Ok(None);
         }
-        super::diff::filtered_tree_stats(&self.command, &[previous.clone(), current.clone()], paths)
+        if native::Context::copies(&self.repo) {
+            return Ok(None);
+        }
+        self.native_stats(&[previous.clone(), current.clone()], Some(paths))
             .map(Some)
     }
 
     fn diff_tree_stats(&self, pairs: &[super::DiffPair]) -> Result<super::DiffBatch> {
-        super::diff::tree_stats(&self.command, pairs)
+        self.native_stats(pairs, None)
     }
 }
 
@@ -421,6 +418,11 @@ impl AncestryBackend for GixBackend {
         crate::diagnostics::count("merge_base_searches", 1);
         let main_oid = Self::object_id(main_oid)?;
         let head_oid = Self::object_id(head_oid)?;
+        if !self.grafts.is_empty() {
+            return self
+                .grafted_merge_base(main_oid, head_oid)
+                .map(|id| id.map(|id| id.to_string()));
+        }
         let bases = self
             .repo
             .merge_bases_many(main_oid, &[head_oid])
@@ -442,17 +444,22 @@ impl AncestryBackend for GixBackend {
             walk = walk.with_hidden([base_oid]);
         }
 
-        let mut nodes = Vec::new();
-        for info in walk
-            .all()
-            .map_err(|source| GitLsError::gix("walk revisions", source))?
-        {
-            let info =
-                info.map_err(|source| GitLsError::gix("read revision walk entry", source))?;
-            let parents = self.effective_parents(info.id, info.parent_ids.into_vec());
-            self.remember_parents(info.id, &parents);
-            nodes.push((info.id, parents));
-        }
+        let nodes = if self.grafts.is_empty() {
+            let mut nodes = Vec::new();
+            for info in walk
+                .all()
+                .map_err(|source| GitLsError::gix("walk revisions", source))?
+            {
+                let info =
+                    info.map_err(|source| GitLsError::gix("read revision walk entry", source))?;
+                let parents = self.effective_parents(info.id, info.parent_ids.into_vec());
+                self.remember_parents(info.id, &parents);
+                nodes.push((info.id, parents));
+            }
+            nodes
+        } else {
+            self.grafted_range([head_oid], base_oid, true)?
+        };
         crate::diagnostics::count("ancestry_vertices", nodes.len());
         crate::diagnostics::count(
             "ancestry_edges",

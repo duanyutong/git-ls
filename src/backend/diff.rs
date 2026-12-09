@@ -20,6 +20,7 @@ impl DiffPair {
 pub(crate) struct DiffBatch {
     pub(crate) stats: Vec<DiffStat>,
     pub(crate) paths: Vec<String>,
+    pub(crate) observed: Option<Vec<Vec<String>>>,
 }
 
 /// Effective inputs for one capture; path fingerprints permit subset validation.
@@ -348,6 +349,7 @@ pub(super) fn diff_with_trees(
     Ok(batch)
 }
 
+#[cfg(test)]
 pub(super) fn filtered_tree_stats(
     git: &(impl GitCommand + ?Sized),
     pairs: &[DiffPair; 2],

@@ -27,6 +27,30 @@ struct StatisticsSelection<'a> {
     all_paths: BTreeSet<&'a str>,
 }
 
+fn covers_dependencies(
+    batch: &DiffBatch,
+    missing: &[DiffPair],
+    selection: &StatisticsSelection<'_>,
+) -> bool {
+    let Some(observed) = batch.observed.as_ref() else {
+        return batch
+            .paths
+            .iter()
+            .all(|path| selection.all_paths.contains(path.as_str()));
+    };
+    observed.len() == missing.len()
+        && missing.iter().zip(observed).all(|(pair, paths)| {
+            selection
+                .dependencies
+                .get(&pair.key())
+                .is_some_and(|validated| {
+                    paths
+                        .iter()
+                        .all(|path| validated.binary_search(path).is_ok())
+                })
+        })
+}
+
 fn invalid() -> GitLsError {
     GitLsError::git_command(
         "diff statistics",
@@ -40,6 +64,7 @@ fn assembled(
     paths: Vec<String>,
 ) -> Result<DiffBatch> {
     Ok(DiffBatch {
+        observed: None,
         stats: pairs
             .iter()
             .map(|pair| {
@@ -324,10 +349,7 @@ impl Session<'_> {
             Some(batch) => batch,
             None => self.checked_tree_stats(&missing)?,
         };
-        let covered = batch
-            .paths
-            .iter()
-            .all(|path| selection.all_paths.contains(path.as_str()));
+        let covered = covers_dependencies(&batch, &missing, selection);
         let stable = covered && self.inner.diff_snapshot(&selection.paths).as_ref() == Some(before);
         if stable {
             let selected: HashSet<_> = selection.pairs.iter().map(DiffPair::key).collect();
@@ -341,6 +363,7 @@ impl Session<'_> {
                 self.retain_statistics(
                     &retained,
                     &DiffBatch {
+                        observed: None,
                         stats,
                         paths: Vec::new(),
                     },

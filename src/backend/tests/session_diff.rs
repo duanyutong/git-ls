@@ -72,6 +72,7 @@ impl DiffStatBackend for Statistics {
             return Err(GitLsError::TestFixture("optional failure".into()));
         }
         Ok(Some(DiffBatch {
+            observed: None,
             stats: if matches!(mode, Incremental::Short) {
                 vec![]
             } else {
@@ -161,6 +162,7 @@ impl DiffStatBackend for Statistics {
             return Err(GitLsError::TestFixture("failed comparison".into()));
         }
         Ok(DiffBatch {
+            observed: None,
             stats: if self.short_at == Some(call) {
                 Vec::new()
             } else {
