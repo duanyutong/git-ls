@@ -22,8 +22,10 @@ wildcards = "deny"
 skip = [
   # gix-pack uses clru, which requires hashbrown 0.16; other dependencies use 0.17.
   { name = "hashbrown", version = "0.16.1" },
-  # gix-macros and jiff-static require syn 2; other derive macros use syn 3.
-  { name = "syn", version = "2.0.119" },
+  # Prodash uses parking_lot 0.12, while the upgraded object store uses 0.13.
+  { name = "parking_lot", version = "0.12.5" },
+  { name = "parking_lot_core", version = "0.9.12" },
+  { name = "lock_api", version = "0.4.14" },
 ]
 
 [sources]

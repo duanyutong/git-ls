@@ -96,7 +96,7 @@ fn compact_names_remain_on_one_line_and_retain_the_checked_out_branch() {
             vec!["e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}"],
             None,
             9,
-            "e\u{301}e\u{301}e\u{301}e...",
+            "e\u{301}e\u{301}e\u{301}e\u{301}...",
         ),
     ] {
         let mut point = point_with_count("abcdef0", &names, 1, "subject");
