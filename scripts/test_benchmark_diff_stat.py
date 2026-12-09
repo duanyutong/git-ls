@@ -17,6 +17,18 @@ SPEC.loader.exec_module(benchmark)
 
 
 class LifecycleFixtures(unittest.TestCase):
+    def test_cross_engine_comparison_preserves_the_row_identity(self) -> None:
+        git_count = b" 1h branch subject       +125    -2 a1b2c3d\n"
+        native_count = b" 2h branch subject  +3 -2 a1b2c3d\n"
+        self.assertEqual(
+            benchmark.comparable_output(git_count, True),
+            benchmark.comparable_output(native_count, True),
+        )
+        self.assertNotEqual(
+            benchmark.comparable_output(git_count, False),
+            benchmark.comparable_output(native_count, False),
+        )
+
     def test_large_edit_changes_one_path_without_losing_the_large_layer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             case = benchmark.Case("edit", 1, "large_edit", paths=8)

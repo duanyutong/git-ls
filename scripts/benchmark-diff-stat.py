@@ -20,6 +20,7 @@ import tempfile
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import BinaryIO
 
 import benchmark_metrics
 
@@ -47,6 +48,7 @@ CASES = [
     Case("independent-128", 128),
     Case("independent-512", 512),
     Case("stack-32", 32, "stack"),
+    Case("repetitive-stack-60", 60, "repetitive"),
     Case("shared-16-plus-32", 32, "shared"),
     Case("empty-32", 32, "empty"),
     Case("orphans-8", 8, "orphan"),
@@ -101,30 +103,40 @@ def git(repo: pathlib.Path, *args: str, data: bytes | None = None) -> bytes:
     ).stdout
 
 
+def repetitive_text(layer: int) -> bytes:
+    """Generate repeated records with a moving substitution and deletion boundary."""
+    unchanged = b"".join(f"repeated record {line:04}\n".encode() for line in range(1000))
+    return unchanged * (60 - layer // 3) + f"changed record {layer}\n".encode() + unchanged * 40
+
+
 def fixture(directory: pathlib.Path, case: Case) -> pathlib.Path:
+    with tempfile.TemporaryFile() as records:
+        return import_fixture(directory, case, records)
+
+
+def import_fixture(directory: pathlib.Path, case: Case, records: BinaryIO) -> pathlib.Path:
     repo = directory / case.name
     repo.mkdir(parents=True)
     git(repo, "-c", "init.templateDir=", "init", "-q", "-b", "main")
     git(repo, "config", "gc.auto", "0")
     git(repo, "config", "core.attributesFile", os.devnull)
-    records = bytearray()
     mark = 0
 
     def commit(ref: str, parent: int, files: list[tuple[str, bytes]], delete: bool = False) -> int:
         nonlocal mark
         mark += 1
-        records.extend(
+        records.write(
             f"commit refs/heads/{ref}\nmark :{mark}\n"
             f"committer Benchmark <benchmark@example.invalid> {1700000000 + mark} +0000\n"
             "data 6\nlayer\n".encode()
         )
-        records.extend(f"from :{parent}\n".encode() if parent else b"deleteall\n")
+        records.write(f"from :{parent}\n".encode() if parent else b"deleteall\n")
         if delete:
-            records.extend(b"deleteall\n")
+            records.write(b"deleteall\n")
         for path, content in files:
-            records.extend(f"M 100644 inline {path}\ndata {len(content)}\n".encode())
-            records.extend(content + b"\n")
-        records.extend(b"\n")
+            records.write(f"M 100644 inline {path}\ndata {len(content)}\n".encode())
+            records.write(content + b"\n")
+        records.write(b"\n")
         return mark
 
     initial = [
@@ -138,6 +150,8 @@ def fixture(directory: pathlib.Path, case: Case) -> pathlib.Path:
         ]
     if case.shape == "large":
         initial = [("data", b"stable content\n" * 200000)]
+    if case.shape == "repetitive":
+        initial = [("generated.txt", repetitive_text(0))]
     base = commit("main", 0, initial or [("data", b"base\n")])
     spacing = max(1, case.main_commits // (2 * (case.merged_branches + 1)))
     merged = {
@@ -146,7 +160,7 @@ def fixture(directory: pathlib.Path, case: Case) -> pathlib.Path:
     for index in range(case.main_commits):
         base = commit("main", base, [])
         if (alias := merged.get(index + 1)) is not None:
-            records.extend(f"reset refs/heads/merged-{alias:03}\nfrom :{base}\n\n".encode())
+            records.write(f"reset refs/heads/merged-{alias:03}\nfrom :{base}\n\n".encode())
     trunk = base
     if case.shape.startswith("shared") or case.shape == "branchless":
         for index in range(case.trunk):
@@ -160,7 +174,7 @@ def fixture(directory: pathlib.Path, case: Case) -> pathlib.Path:
     for index in range(case.layers):
         parent = (
             trunk
-            if case.shape in ("stack", "stack_edit")
+            if case.shape in ("stack", "stack_edit", "repetitive")
             or case.shape.startswith("shared")
             or case.shape == "branchless"
             else base
@@ -177,6 +191,8 @@ def fixture(directory: pathlib.Path, case: Case) -> pathlib.Path:
             files = []
         elif case.shape == "large":
             files = [("data", initial[0][1] + b"changed\n")]
+        elif case.shape == "repetitive":
+            files.append(("generated.txt", repetitive_text(index + 1)))
         elif case.shape == "binary":
             files = [("binary", b"\0binary\0content\0")]
         elif case.shape == "large_edit":
@@ -194,9 +210,16 @@ def fixture(directory: pathlib.Path, case: Case) -> pathlib.Path:
                 (f"file-{number:05}-" + "x" * 210, b"changed\n") for number in range(case.paths)
             ]
         tip = commit(f"topic-{index:03}", parent, files, bool(case.renames))
-        if case.shape in ("stack", "stack_edit"):
+        if case.shape in ("stack", "stack_edit", "repetitive"):
             trunk = tip
-    git(repo, "fast-import", "--quiet", data=bytes(records))
+    records.seek(0)
+    subprocess.run(
+        ["git", "-C", str(repo), "fast-import", "--quiet"],
+        stdin=records,
+        env=ENV,
+        capture_output=True,
+        check=True,
+    )
     if case.depth:
         source = repo.with_name(f"{case.name}-source")
         repo.rename(source)
@@ -368,9 +391,12 @@ def measure(
         )
         if slave is not None:
             os.close(slave)
+        first_output_ms = None
         if master is not None:
             try:
                 while chunk := os.read(master, 65536):
+                    if first_output_ms is None:
+                        first_output_ms = (time.perf_counter() - started) * 1000
                     output.write(chunk)
             except OSError as error:
                 if error.errno != errno.EIO:
@@ -396,6 +422,7 @@ def measure(
     return (
         {
             "elapsed_ms": elapsed,
+            "first_output_ms": first_output_ms,
             "peak_rss_bytes": rss,
             "cpu_ms": cpu,
             "host_before": host_before,
@@ -404,6 +431,18 @@ def measure(
         stdout,
         debug,
     )
+
+
+def comparable_output(output: bytes, omit_counts: bool) -> bytes:
+    """Compare rows at stable ages, optionally omitting numeric columns."""
+    rows = []
+    for row in output.splitlines():
+        row = re.sub(rb"^ *(?:now|[0-9]+[smhdwMy])(?= +)", b"@", row)
+        if omit_counts:
+            row = re.sub(rb" +\+[0-9]+ +-[0-9]+(?= +[0-9a-f]{7,64}$)", b"", row)
+            row = b" ".join(row.split())
+        rows.append(row)
+    return b"\n".join(rows)
 
 
 def visible_style_digest(output: bytes) -> str:
@@ -434,6 +473,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=pathlib.Path, required=True)
     parser.add_argument("--baseline", type=pathlib.Path)
+    parser.add_argument(
+        "--different-counting-engines",
+        action="store_true",
+        help="Compare topology across binaries and counts against each binary’s uncached run.",
+    )
     parser.add_argument("--directory", type=pathlib.Path, required=True)
     parser.add_argument("--backend", choices=["gix", "shell"], default="gix")
     parser.add_argument("--repeats", type=int, default=9)
@@ -476,15 +520,26 @@ def main() -> None:
             }
             if not modes:
                 continue
-            outputs: dict[str, bytes] = {}
+            outputs: dict[tuple[str, str], bytes] = {}
+            reference: dict[str, bytes] = {}
             samples: dict[str, list[benchmark_metrics.Sample]] = {}
             for name, binary in binaries.items():
                 for mode, flags in modes.items():
                     _, output, _ = measure(binary, repos[name], args.backend, flags)
-                    if mode in outputs and outputs[mode] != output:
+                    visible = comparable_output(output, args.different_counting_engines)
+                    if mode in reference and reference[mode] != visible:
                         raise AssertionError(f"output mismatch: {case.name} {mode}")
-                    outputs[mode] = output
+                    reference[mode] = visible
+                    outputs[name, mode] = comparable_output(output, False)
                     samples[f"{name}.{mode}"] = []
+            cache_seeds: dict[str, pathlib.Path] = {}
+            if case.shape == "repetitive":
+                for name, repo in repos.items():
+                    cache = repo / ".git/git-ls/cache"
+                    if cache.exists():
+                        seed = repo.parent / "cache-seed"
+                        shutil.copytree(cache, seed)
+                        cache_seeds[name] = seed
             order = [(name, mode) for name in binaries for mode in modes]
             changing_outputs: dict[str, bytes] = {}
             measurement_order = []
@@ -494,8 +549,11 @@ def main() -> None:
                     measurement_order.append(
                         {"repetition": repetition, "binary": name, "mode": mode}
                     )
-                    if mode == "cold_on":
-                        shutil.rmtree(repos[name] / ".git/git-ls/cache", ignore_errors=True)
+                    cache = repos[name] / ".git/git-ls/cache"
+                    if mode == "cold_on" or name in cache_seeds:
+                        shutil.rmtree(cache, ignore_errors=True)
+                    if mode != "cold_on" and name in cache_seeds:
+                        shutil.copytree(cache_seeds[name], cache)
                     token = repetition * len(modes) + list(modes).index(mode)
                     prepare_sample(
                         binaries[name], repos[name], case, args.backend, modes[mode], token
@@ -514,9 +572,20 @@ def main() -> None:
                         "inactive",
                     ):
                         key = f"{repetition}.{mode}"
+                        live_flags = [flag for flag in modes[mode] if flag != "--refresh-cache"]
+                        if "--no-cache" not in live_flags:
+                            live_flags.append("--no-cache")
+                        _, serial, _ = measure(
+                            binaries[name], repos[name], args.backend, live_flags
+                        )
+                        expected = comparable_output(serial, False)
+                        if expected != comparable_output(output, False):
+                            raise AssertionError(f"count mismatch: {case.name} {name}.{mode}")
+                        output = comparable_output(output, args.different_counting_engines)
                         expected = changing_outputs.setdefault(key, output)
                     else:
-                        expected = outputs[mode]
+                        expected = outputs[name, mode]
+                        output = comparable_output(output, False)
                     if output != expected:
                         raise AssertionError(f"unstable output: {case.name} {name}.{mode}")
                     samples[f"{name}.{mode}"].append(sample)
@@ -531,7 +600,7 @@ def main() -> None:
                     if mode == "cold_on":
                         shutil.rmtree(repos[name] / ".git/git-ls/cache", ignore_errors=True)
                     trace = (args.directory / f"{case.name}.{name}.{mode}.trace.jsonl").resolve()
-                    trace.unlink(missing_ok=True)
+                    trace.write_bytes(b"")
                     probe_flags = modes.get(
                         mode, ["--no-diff-stat"] if mode.endswith("off") else ["--diff-stat"]
                     )
@@ -558,7 +627,10 @@ def main() -> None:
                         else None,
                         colour="always" if mode.startswith("wide_colour") else "never",
                     )
-                    visible = re.sub(rb"\x1b\[[0-9;]*m", b"", probe_output)
+                    visible = comparable_output(
+                        re.sub(rb"\x1b\[[0-9;]*m", b"", probe_output),
+                        args.different_counting_engines,
+                    )
                     if mode in probe_outputs and probe_outputs[mode] != visible:
                         raise AssertionError(f"probe output mismatch: {case.name} {mode}")
                     probe_outputs[mode] = visible
@@ -568,7 +640,11 @@ def main() -> None:
                         else None
                     )
                     if style_digest is not None:
-                        if mode in probe_styles and probe_styles[mode] != style_digest:
+                        if (
+                            not args.different_counting_engines
+                            and mode in probe_styles
+                            and probe_styles[mode] != style_digest
+                        ):
                             raise AssertionError(f"visible colour mismatch: {case.name} {mode}")
                         probe_styles[mode] = style_digest
                     (args.directory / f"{case.name}.{name}.{mode}.debug.txt").write_text(debug)

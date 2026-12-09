@@ -6,6 +6,10 @@ Its implementation is divided into measurement, diagnostics, admission, configur
 ## Measurement contract
 
 The maintained `scripts/benchmark-diff-stat.py` harness records whole-process elapsed time, child CPU consumption and peak resident memory where available.
+Fixed-width terminal probes also record elapsed time to the first non-empty stdout read, with diagnostics captured separately.
+The reported peak from `wait4` is a per-process figure and cannot establish the simultaneous resident memory of a process tree.
+The `repetitive-stack-60` case generates its own history and restores the cached seed between timed invocations.
+Use `--different-counting-engines` to compare layout and topology across engines while checking the numeric results against each binary's own execution.
 Every sample includes host conditions before and after execution, including available processor count and load averages where the operating system exposes them.
 Unavailable load telemetry is represented explicitly.
 The ratio of load average to available processors provides context; it does not establish the cause of waiting or prove that a host was uncontended.

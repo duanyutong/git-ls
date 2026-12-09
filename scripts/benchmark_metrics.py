@@ -4,7 +4,7 @@ import math
 import os
 import statistics
 import time
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 
 class HostState(TypedDict):
@@ -18,6 +18,7 @@ class HostState(TypedDict):
 
 class Sample(TypedDict):
     elapsed_ms: float
+    first_output_ms: NotRequired[float | None]
     peak_rss_bytes: int | None
     cpu_ms: float | None
     host_before: HostState
