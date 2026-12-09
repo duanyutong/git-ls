@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -344,6 +345,29 @@ def prepare_sample(
         git(repo, "fast-import", "--quiet", "--force", data=record + content + b"\n")
 
 
+def process_tree_rss(pid: int) -> int | None:
+    """Sum the resident memory reported for a process and its current descendants."""
+    try:
+        snapshot = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,rss="],
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=1,
+        ).stdout
+        processes = [tuple(map(int, line.split())) for line in snapshot.splitlines()]
+    except OSError, ValueError, subprocess.SubprocessError:
+        return None
+    descendants = {pid}
+    while True:
+        added = {child for child, parent, _ in processes if parent in descendants} - descendants
+        if not added:
+            break
+        descendants.update(added)
+    resident = sum(rss for child, _, rss in processes if child in descendants)
+    return resident * 1024 if resident else None
+
+
 def measure(
     binary: pathlib.Path,
     repo: pathlib.Path,
@@ -352,6 +376,7 @@ def measure(
     trace: pathlib.Path | None = None,
     width: int | None = None,
     colour: str = "never",
+    sample_memory: bool = False,
 ) -> tuple[benchmark_metrics.Sample, bytes, str]:
     command = [
         str(binary),
@@ -389,6 +414,21 @@ def measure(
             stdout=slave if slave is not None else output,
             stderr=diagnostics,
         )
+        peak_tree = None
+        sampler = None
+        stop = threading.Event()
+
+        def sample() -> None:
+            nonlocal peak_tree
+            while not stop.is_set():
+                resident = process_tree_rss(child.pid)
+                if resident is not None:
+                    peak_tree = max(peak_tree or 0, resident)
+                stop.wait(0.02)
+
+        if sample_memory:
+            sampler = threading.Thread(target=sample, daemon=True)
+            sampler.start()
         if slave is not None:
             os.close(slave)
         first_output_ms = None
@@ -412,6 +452,9 @@ def measure(
             child.wait()
             rss, cpu = None, None
         elapsed = (time.perf_counter() - started) * 1000
+        if sampler is not None:
+            stop.set()
+            sampler.join()
         host_after = benchmark_metrics.host_state()
         output.seek(0)
         diagnostics.seek(0)
@@ -424,6 +467,7 @@ def measure(
             "elapsed_ms": elapsed,
             "first_output_ms": first_output_ms,
             "peak_rss_bytes": rss,
+            "sampled_peak_tree_rss_bytes": peak_tree,
             "cpu_ms": cpu,
             "host_before": host_before,
             "host_after": host_after,
@@ -477,6 +521,11 @@ def main() -> None:
         "--different-counting-engines",
         action="store_true",
         help="Compare topology across binaries and counts against each binary’s uncached run.",
+    )
+    parser.add_argument(
+        "--sample-process-memory",
+        action="store_true",
+        help="Sample simultaneous process-tree RSS during diagnostic probes only.",
     )
     parser.add_argument("--directory", type=pathlib.Path, required=True)
     parser.add_argument("--backend", choices=["gix", "shell"], default="gix")
@@ -626,6 +675,7 @@ def main() -> None:
                         if mode.startswith("wide_colour")
                         else None,
                         colour="always" if mode.startswith("wide_colour") else "never",
+                        sample_memory=args.sample_process_memory,
                     )
                     visible = comparable_output(
                         re.sub(rb"\x1b\[[0-9;]*m", b"", probe_output),

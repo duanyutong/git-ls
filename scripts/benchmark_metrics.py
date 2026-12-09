@@ -20,6 +20,7 @@ class Sample(TypedDict):
     elapsed_ms: float
     first_output_ms: NotRequired[float | None]
     peak_rss_bytes: int | None
+    sampled_peak_tree_rss_bytes: NotRequired[int | None]
     cpu_ms: float | None
     host_before: HostState
     host_after: HostState

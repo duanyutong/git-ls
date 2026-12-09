@@ -8,6 +8,7 @@ Its implementation is divided into measurement, diagnostics, admission, configur
 The maintained `scripts/benchmark-diff-stat.py` harness records whole-process elapsed time, child CPU consumption and peak resident memory where available.
 Fixed-width terminal probes also record elapsed time to the first non-empty stdout read, with diagnostics captured separately.
 The reported peak from `wait4` is a per-process figure and cannot establish the simultaneous resident memory of a process tree.
+The `--sample-process-memory` option samples process-tree resident memory during diagnostic probes separately from the latency trials.
 The `repetitive-stack-60` case generates its own history and restores the cached seed between timed invocations.
 Use `--different-counting-engines` to compare layout and topology across engines while checking the numeric results against each binary's own execution.
 Every sample includes host conditions before and after execution, including available processor count and load averages where the operating system exposes them.
@@ -178,3 +179,31 @@ Missing records, unexpected paths and incomplete subtotal batches trigger comple
 Encoding recognises shared dependency allocations before enumerating paths or constructing path identifiers, avoiding repeated hashing of identical decoded sets across historical comparisons.
 Equal dependency contents still intern identically when their runtime allocations differ.
 Decoding reserves the known dependency and comparison collection sizes within the existing representation bounds.
+
+## Native comparison scheduling
+
+A complete cache hit returns validated counts without creating a worker.
+For an eligible batch, native workers compare whole directional tree pairs with private diff resources and a shared object store.
+The coordinator restores request order, validates the results and publishes cache entries.
+The native worker counter reports the number of workers used, while the cumulative worker duration sums elapsed time in each worker and can exceed the batch duration.
+
+The default admits two workers when at least 60 distinct cached-mode comparisons remain and two CPUs are available.
+A non-blocking lease in the common Git directory allows one worker pool per repository, including its linked worktrees.
+Contending and cache-bypassing runs execute the same comparisons serially.
+The workers share a 16 MiB decoded-object cache budget, with private diff buffers measured separately in resident memory.
+The measured 32-layer batch fell below the 10% median improvement criterion and remains serial.
+
+On the generated 60-layer fixture, each mode used 30 serially scheduled release trials.
+
+| Comparison | Baseline median | Candidate median | Candidate p95 |
+| --- | ---: | ---: | ---: |
+| Cold against serial native Gix | 343.38 ms | 216.63 ms | 316.74 ms |
+| Cold against the dependency-upgrade release | 284.32 ms | 224.76 ms | 592.53 ms |
+| Warm against the dependency-upgrade release | 51.85 ms | 21.96 ms | 103.66 ms |
+
+Across the calibration and final trials, the cold median improvement against the dependency-upgrade release ranged from 21% to 30%, so the 25% target was met in some runs.
+The final cold native trials recorded peak resident memory of 70 MiB for the serial baseline and 105 MiB for the two-worker candidate.
+Five paired trials with simultaneous refreshes sampled 130 MiB for serial native and 139 MiB with the per-repository lease, with median time to both exits increasing from 787 ms to 939 ms.
+For simultaneous cache-bypassing invocations, which both run serially, the sampled aggregate peak was 75 MiB.
+Warm native diagnostic probes recorded 60 comparison hits, zero numeric work and zero Git child invocations.
+The fixture uses only generated repository contents.

@@ -12,6 +12,7 @@ use crate::model::DiffStat;
 
 use super::GixBackend;
 
+#[derive(Clone)]
 pub(super) struct Resources {
     numeric: Platform,
     rewrites: Platform,
@@ -203,6 +204,7 @@ impl GixBackend {
         }
         let _perf = crate::diagnostics::operation("diff_stat");
         let mut captured = self.native_context.borrow_mut();
+        let cacheable = captured.is_some();
         let mut fresh;
         let (repo, resources) = if let Some(context) = captured.as_mut() {
             (&context.repo, &mut context.resources)
@@ -214,14 +216,26 @@ impl GixBackend {
         let mut observed = BTreeSet::new();
         let mut pair_paths: Vec<Vec<String>> = Vec::with_capacity(pairs.len());
         let mut seen = std::collections::HashMap::<&DiffPair, usize>::new();
-        crate::diagnostics::count(
-            "diff_tree_pairs",
-            pairs
-                .iter()
-                .filter(|pair| pair.base.as_ref() != Some(&pair.head))
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-        );
+        let distinct = pairs
+            .iter()
+            .filter(|pair| pair.base.as_ref() != Some(&pair.head))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        crate::diagnostics::count("diff_tree_pairs", distinct);
+        if cacheable
+            && paths.is_none()
+            && distinct == pairs.len()
+            && distinct >= PARALLEL_PAIR_THRESHOLD
+        {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |cpus| worker_count(distinct, cpus.get()));
+            if workers > 1
+                && let Some(store) = crate::cache::Store::open(repo.common_dir())
+                && let Some(_lease) = store.lock(WORKER_LEASE)
+            {
+                return parallel(repo, resources, pairs, workers);
+            }
+        }
         for pair in pairs {
             if let Some(&index) = seen.get(pair) {
                 batch.stats.push(batch.stats[index]);
@@ -405,3 +419,117 @@ impl Context {
         Ok(crate::cache::hash(&(config, attributes, files)))
     }
 }
+
+const PARALLEL_PAIR_THRESHOLD: usize = 60;
+// Linked worktrees share the worker limit through their common directory.
+const WORKER_LEASE: &str = "native-diff-workers.lock";
+
+type Comparison = (usize, DiffStat, BTreeSet<String>);
+
+fn worker_count(pairs: usize, cpus: usize) -> usize {
+    // Spawning workers must pay for separate diff buffers and object caches.
+    if pairs < PARALLEL_PAIR_THRESHOLD {
+        1
+    } else {
+        cpus.clamp(1, 2)
+    }
+}
+
+fn parallel(
+    repo: &gix::Repository,
+    resources: &Resources,
+    pairs: &[DiffPair],
+    workers: usize,
+) -> Result<DiffBatch> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let repo = repo.clone().into_sync();
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let (mut rows, worker_time) = std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(workers);
+        let mut failure = None;
+        for _ in 0..workers {
+            let repo = &repo;
+            let next = &next;
+            let cancelled = &cancelled;
+            let mut local = resources.clone();
+            let job = std::thread::Builder::new().spawn_scoped(
+                scope,
+                move || -> Result<(Vec<Comparison>, std::time::Duration)> {
+                    let started = std::time::Instant::now();
+                    let mut repo = repo.to_thread_local();
+                    repo.object_cache_size(16 * 1024 * 1024 / workers);
+                    let mut rows = Vec::new();
+                    while !cancelled.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(pair) = pairs.get(index) else { break };
+                        let (stat, paths) = local.compare(&repo, pair, None).inspect_err(|_| {
+                            cancelled.store(true, Ordering::Relaxed);
+                        })?;
+                        rows.push((index, stat, paths));
+                    }
+                    Ok((rows, started.elapsed()))
+                },
+            );
+            match job {
+                Ok(job) => jobs.push(job),
+                Err(error) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    failure = Some(GitLsError::gix("start native diff worker", error));
+                    break;
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(pairs.len());
+        let mut worker_time = std::time::Duration::ZERO;
+        for job in jobs {
+            match job.join() {
+                Ok(Ok((batch, elapsed))) => {
+                    rows.extend(batch);
+                    worker_time = worker_time.saturating_add(elapsed);
+                }
+                Ok(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
+                Err(_) => {
+                    failure.get_or_insert_with(|| {
+                        GitLsError::git_command(
+                            "native diff statistics",
+                            "comparison worker failed",
+                        )
+                    });
+                }
+            }
+        }
+        failure.map_or(Ok((rows, worker_time)), Err)
+    })?;
+    if rows.len() != pairs.len() {
+        return Err(GitLsError::git_command(
+            "native diff statistics",
+            "incomplete parallel batch",
+        ));
+    }
+    rows.sort_unstable_by_key(|row| row.0);
+    let mut batch = DiffBatch::default();
+    let mut observed = BTreeSet::new();
+    let mut pair_paths = Vec::with_capacity(rows.len());
+    for (_, stat, paths) in rows {
+        batch.stats.push(stat);
+        observed.extend(paths.iter().cloned());
+        pair_paths.push(paths.into_iter().collect());
+    }
+    batch.observed = Some(pair_paths);
+    batch.paths = observed.into_iter().collect();
+    crate::diagnostics::event(format_args!(
+        "native_diff_worker_time cumulative_ms={:.3}",
+        worker_time.as_secs_f64() * 1000.0,
+    ));
+    crate::diagnostics::count("native_diff_workers", workers);
+    crate::diagnostics::count("native_diff_comparisons", pairs.len());
+    Ok(batch)
+}
+
+#[cfg(test)]
+#[path = "../tests/native_workers.rs"]
+mod repositories;
