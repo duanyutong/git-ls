@@ -204,11 +204,11 @@ impl GixBackend {
         let _perf = crate::diagnostics::operation("diff_stat");
         let mut captured = self.native_context.borrow_mut();
         let mut fresh;
-        let resources = if let Some(context) = captured.as_mut() {
-            &mut context.resources
+        let (repo, resources) = if let Some(context) = captured.as_mut() {
+            (&context.repo, &mut context.resources)
         } else {
             fresh = Resources::new(&self.repo)?;
-            &mut fresh
+            (&self.repo, &mut fresh)
         };
         let mut batch = DiffBatch::default();
         let mut observed = BTreeSet::new();
@@ -230,7 +230,7 @@ impl GixBackend {
                 continue;
             }
             seen.insert(pair, batch.stats.len());
-            let (stat, paths) = resources.compare(&self.repo, pair, paths)?;
+            let (stat, paths) = resources.compare(repo, pair, paths)?;
             crate::diagnostics::count(
                 "native_diff_comparisons",
                 usize::from(pair.base.as_ref() != Some(&pair.head)),
@@ -249,6 +249,8 @@ impl GixBackend {
 pub(super) struct Context {
     pub(super) resources: Resources,
     configuration: u64,
+    pub(super) source: u64,
+    pub(super) repo: gix::Repository,
     scope: u64,
 }
 
@@ -276,6 +278,8 @@ impl Context {
         Ok(Self {
             resources,
             configuration,
+            source: fingerprint,
+            repo: repo.clone(),
             scope,
         })
     }
@@ -394,7 +398,9 @@ impl Context {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(GitLsError::gix("read global diff attributes", error)),
             };
-            files.push((path, file));
+            // Only the ordered contents affect the rules.
+            // The same repository can be rediscovered through an absolute path.
+            files.push(file);
         }
         Ok(crate::cache::hash(&(config, attributes, files)))
     }

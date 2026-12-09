@@ -7,7 +7,8 @@ Production code shall not contain unsafe code, unchecked panics or unfinished pa
 Use `just check` and `just coverage` for acceptance before committing.
 See [development](docs/development.md) and [testing](docs/testing.md).
 Tests shall use disposable repositories and isolated Git configuration.
-Persistent application settings belong in Git configuration; Git shall handle file parsing, includes, Boolean conversion and scope precedence.
+Persistent application settings belong in Git configuration.
+The native backend uses gitoxide for parsing, includes and scope resolution with Git-compatible Boolean conversion, and the shell backend delegates those operations to Git.
 Configuration keys use camelCase; command-line flags use kebab-case.
 Execute `just` and `prek` outside the sandbox where cache or compiler access requires it.
 

@@ -394,6 +394,75 @@ impl Session<'_> {
         assembled(pairs, &values, batch.paths)
     }
 
+    fn acquire_cold_statistics(
+        &self,
+        pairs: &[DiffPair],
+        requested: &[DiffPair],
+        source: u64,
+        scope: u64,
+    ) -> Result<DiffBatch> {
+        for pair in requested {
+            crate::diagnostics::event(format_args!(
+                "diff_cache pair={} context={scope} status=miss reason=context_absent",
+                pair.key()
+            ));
+        }
+        let batch = self.checked_tree_stats(requested)?;
+        let observed = batch.observed.as_ref().ok_or_else(invalid)?;
+        if observed.len() != requested.len() {
+            return Err(invalid());
+        }
+        let dependencies = requested
+            .iter()
+            .zip(observed)
+            .map(|(pair, paths)| (pair.key(), Rc::new(paths.clone())))
+            .collect();
+        let selection = self.statistics_selection(requested, &dependencies);
+        let before = self.inner.captured_diff_snapshot(&selection.paths);
+        let after = self.inner.diff_snapshot(&selection.paths);
+        let verified = self.inner.captured_diff_source() == Some(source);
+        if let Some(context) = before.as_ref()
+            && verified
+            && after.as_ref() == Some(context)
+        {
+            self.facts.borrow_mut().diff.active.extend(
+                selection
+                    .pairs
+                    .iter()
+                    .map(|pair| (context.scope, pair.key())),
+            );
+            let selected: HashSet<_> = selection.pairs.iter().collect();
+            let (pairs, stats): (Vec<_>, Vec<_>) = requested
+                .iter()
+                .zip(&batch.stats)
+                .filter(|(pair, _)| selected.contains(pair))
+                .map(|(pair, stat)| (pair.clone(), *stat))
+                .unzip();
+            self.retain_statistics(
+                &pairs,
+                &DiffBatch {
+                    stats,
+                    ..DiffBatch::default()
+                },
+                &dependencies,
+                context,
+            );
+        } else {
+            crate::diagnostics::event(format_args!(
+                "diff_admission status=rejected reason=native_proof_unavailable source_matches={verified} capture_available={} paths={}",
+                after.is_some(),
+                selection.paths.len()
+            ));
+        }
+        crate::diagnostics::count("diff_cache_misses", requested.len());
+        let values = requested
+            .iter()
+            .zip(batch.stats)
+            .map(|(pair, stat)| (pair.key(), stat))
+            .collect();
+        assembled(pairs, &values, batch.paths)
+    }
+
     fn reuse_statistics(&self, pairs: &[DiffPair]) -> Result<DiffBatch> {
         let mut unique = HashMap::new();
         for pair in pairs
@@ -407,6 +476,13 @@ impl Session<'_> {
         if requested.is_empty() {
             crate::diagnostics::count("diff_equal_tree_skips", pairs.len());
             return assembled(pairs, &HashMap::new(), Vec::new());
+        }
+        if self.facts.borrow().diff.scopes.is_empty()
+            && self.inner.supports_observed_diff()
+            && let Some(context) = self.inner.diff_snapshot(&[])
+            && let Some(source) = self.inner.captured_diff_source()
+        {
+            return self.acquire_cold_statistics(pairs, &requested, source, context.scope);
         }
         let dependencies = self.statistics_paths(&requested)?;
         let selection = self.statistics_selection(&requested, &dependencies);

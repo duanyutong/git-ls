@@ -103,6 +103,18 @@ pub(crate) trait DiffStatBackend {
         self.diff_context(paths).map(DiffContext::uniform)
     }
 
+    fn supports_observed_diff(&self) -> bool {
+        false
+    }
+
+    fn captured_diff_source(&self) -> Option<u64> {
+        None
+    }
+
+    fn captured_diff_snapshot<'a>(&self, _paths: &'a [String]) -> Option<DiffContext<'a>> {
+        None
+    }
+
     /// Resolve immutable endpoint trees, reusing already captured commit mappings.
     fn diff_tree_pairs(
         &self,

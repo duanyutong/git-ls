@@ -163,3 +163,64 @@ fn native_graph_applies_added_graft_edges_and_replacement_blob_chains() {
     assert_eq!(native.replace("+3 -0", "+1 -0"), output(&repo, "shell").0);
     assert!(!debug.contains("operation=subprocess_diff "));
 }
+
+#[test]
+fn native_command_scope_and_diff_have_no_git_children() {
+    let repo = fixture();
+    std::fs::write(repo.path().join("sample.txt"), "sample\n").unwrap();
+    repo.commit("changed topic");
+    let trace = repo.path().join("trace.jsonl");
+    let result = repo
+        .command(assert_cmd::cargo::cargo_bin!("git-ls"))
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            "'git-ls.verbosity'='2' 'git-ls.diffstat'='true'",
+        )
+        .env("GIT_TRACE2_EVENT", &trace)
+        .args(["--no-cache-maintenance", "--color", "never", "--debug"])
+        .assert()
+        .success();
+    assert!(String::from_utf8_lossy(&result.get_output().stdout).contains("+1 -0"));
+    assert!(
+        String::from_utf8_lossy(&result.get_output().stderr).contains("native_diff_comparisons=1")
+    );
+    assert!(!trace.exists(), "native invocation launched Git");
+
+    repo.command(assert_cmd::cargo::cargo_bin!("git-ls"))
+        .env("GIT_TRACE2_EVENT", &trace)
+        .args(["--backend", "shell", "--no-cache"])
+        .assert()
+        .success();
+    assert!(
+        std::fs::read_to_string(trace)
+            .unwrap()
+            .contains("\"event\":\"start\"")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn git_dash_c_overrides_local_settings_for_native_external_commands() {
+    let repo = fixture();
+    let directory = tempfile::tempdir().expect("external command directory");
+    std::os::unix::fs::symlink(
+        assert_cmd::cargo::cargo_bin!("git-ls"),
+        directory.path().join("git-ls"),
+    )
+    .expect("external command");
+    repo.git(&["config", "git-ls.diffStat", "false"]);
+    let result = repo
+        .command("git")
+        .env("GIT_EXEC_PATH", directory.path())
+        .args([
+            "-c",
+            "git-ls.diffStat",
+            "ls",
+            "--verbosity",
+            "2",
+            "--no-cache",
+        ])
+        .assert()
+        .success();
+    assert!(String::from_utf8_lossy(&result.get_output().stdout).contains("+0 -0"));
+}

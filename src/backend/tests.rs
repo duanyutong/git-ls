@@ -630,6 +630,9 @@ fn optional_backend_capabilities_have_conservative_defaults() {
         omitted: "none",
     };
     assert!(adapter.diff_snapshot(&[]).is_none());
+    assert!(!adapter.supports_observed_diff());
+    assert!(adapter.captured_diff_source().is_none());
+    assert!(adapter.captured_diff_snapshot(&[]).is_none());
     assert_eq!(adapter.captured_shallow_boundary(), None);
     assert!(
         adapter

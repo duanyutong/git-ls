@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+mod config;
 mod diff;
 mod grafts;
 mod graph;
@@ -32,15 +33,27 @@ pub(crate) struct GixBackend {
 }
 
 impl GixBackend {
-    pub(crate) fn discover(command: ProcessGit) -> Result<Self> {
-        let mut backend = Self::discover_from(".")?;
-        backend.command = command;
-        Ok(backend)
+    pub(crate) fn configuration(&self) -> gix::config::Snapshot<'_> {
+        self.repo.config_snapshot()
+    }
+
+    fn open_repository(directory: impl AsRef<std::path::Path>) -> Result<gix::Repository> {
+        let parameters = config::command_config()?;
+        gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
+            directory,
+            gix::discover::upwards::Options::default(),
+            |mut options, _| {
+                options.permissions.config.git_binary = false;
+                options.permissions.attributes.git_binary = false;
+                options.cli_overrides(parameters)
+            },
+        )
+        .map(|repo| repo.to_thread_local())
+        .map_err(|source| GitLsError::gix("discover repository", source))
     }
 
     pub(crate) fn discover_from(directory: impl AsRef<std::path::Path>) -> Result<Self> {
-        let mut repo = gix::discover_with_environment_overrides(directory)
-            .map_err(|source| GitLsError::gix("discover repository", source))?;
+        let mut repo = Self::open_repository(directory)?;
         grafts::resolve_replacements(&mut repo)?;
         let grafts = grafts::read(&repo)?;
         repo.object_cache_size_if_unset(4 * 1024 * 1024);
@@ -137,11 +150,31 @@ impl DiffStatBackend for GixBackend {
         let repo = if context.is_none() {
             &self.repo
         } else {
-            fresh = gix::discover_with_environment_overrides(self.repo.current_dir()).ok()?;
+            fresh = Self::open_repository(self.repo.current_dir()).ok()?;
             &fresh
         };
         *context = native::Context::open(repo).ok();
         context.as_ref()?.snapshot(repo, paths)
+    }
+
+    fn supports_observed_diff(&self) -> bool {
+        true
+    }
+
+    fn captured_diff_source(&self) -> Option<u64> {
+        self.native_context
+            .borrow()
+            .as_ref()
+            .map(|context| context.source)
+    }
+
+    fn captured_diff_snapshot<'a>(&self, paths: &'a [String]) -> Option<super::DiffContext<'a>> {
+        if paths.iter().any(|path| path.contains('\u{fffd}')) {
+            return None;
+        }
+        let context = self.native_context.borrow();
+        let context = context.as_ref()?;
+        context.snapshot(&context.repo, paths)
     }
 
     fn diff_tree_pairs(

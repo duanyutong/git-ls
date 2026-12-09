@@ -124,6 +124,42 @@ pub(crate) fn read_git_ls_config(git: &dyn GitCommand) -> Result<GitLsConfig> {
     Ok(config)
 }
 
+pub(crate) fn read_native_config(snapshot: &gix::config::File) -> Result<GitLsConfig> {
+    let mut config = GitLsConfig::default();
+    for key in ConfigKey::LOOKUP_ORDER {
+        let name = key.name();
+        let value = if matches!(
+            key,
+            ConfigKey::DiffStat | ConfigKey::Cache | ConfigKey::CacheMaintenance
+        ) {
+            if let Ok(values) = snapshot.raw_values(name) {
+                for value in values.iter().filter(|value| !value.is_empty()) {
+                    gix::config::Boolean::try_from(gix::bstr::BStr::new(value))
+                        .map_err(|_| invalid_git_config(key, &String::from_utf8_lossy(value)))?;
+                }
+            }
+            // Every explicit value has passed coercion, including shadowed entries.
+            // The file accessor distinguishes an implicit true from an empty value.
+            snapshot
+                .boolean(name)
+                .ok()
+                .flatten()
+                .map(|value| std::borrow::Cow::Borrowed(if value { "true" } else { "false" }))
+        } else {
+            snapshot
+                .string(name)
+                .map(|value| {
+                    std::borrow::Cow::Owned(String::from_utf8_lossy(value.as_ref()).into_owned())
+                })
+                .filter(|value: &std::borrow::Cow<'_, str>| !value.trim().is_empty())
+        };
+        if let Some(value) = value {
+            config.set_from_git_config(key, &value)?;
+        }
+    }
+    Ok(config)
+}
+
 #[cfg(test)]
 #[path = "tests/config.rs"]
 mod tests;

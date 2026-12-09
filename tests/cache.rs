@@ -485,7 +485,7 @@ fn configuration_controls_cache_with_git_boolean_conversion() {
     let (_, debug) = run(&repo, &[]);
     assert!(debug.contains("cache=disabled"));
     assert!(
-        debug.contains("operation=subprocess_config parent=config calls=2"),
+        !debug.contains("operation=subprocess_config parent=config"),
         "{debug}"
     );
     assert!(
@@ -499,12 +499,19 @@ fn configuration_controls_cache_with_git_boolean_conversion() {
     assert!(debug.contains("cache=hit"));
     assert!(debug.contains("maintenance=disabled"));
     repo.git(&["config", "git-ls.cache", "invalid"]);
-    repo.command(assert_cmd::cargo::cargo_bin!("git-ls"))
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains(
+    for (backend, message) in [
+        ("gix", "invalid git config git-ls.cache"),
+        (
+            "shell",
             "bad boolean config value 'invalid' for 'git-ls.cache'",
-        ));
+        ),
+    ] {
+        repo.command(assert_cmd::cargo::cargo_bin!("git-ls"))
+            .args(["--backend", backend])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(message));
+    }
 }
 
 #[test]
@@ -606,8 +613,8 @@ fn git_boolean_forms_and_scope_precedence_control_cache() {
 }
 
 #[test]
-fn default_configuration_still_uses_one_startup_query() {
-    let (_, debug) = run(&fixture(), &[]);
+fn shell_defaults_use_one_startup_query() {
+    let (_, debug) = run(&fixture(), &["--backend", "shell"]);
     assert!(
         debug.contains("operation=subprocess_config parent=config calls=1"),
         "{debug}"

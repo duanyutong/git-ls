@@ -572,12 +572,8 @@ fn adjacent_endpoint_discovery_skips_unchanged_subtrees_and_matches_live_counts(
         );
         assert_eq!(refreshed, output);
         if backend == "gix" {
-            assert!(
-                direct
-                    .lines()
-                    .any(|line| line.ends_with("diff_discovery_tree_reads=258")),
-                "{direct}"
-            );
+            assert!(direct.contains("native_diff_comparisons=1"), "{direct}");
+            assert!(!direct.contains("diff_discovery_tree_reads="), "{direct}");
         }
     }
 }

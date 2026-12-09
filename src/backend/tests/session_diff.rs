@@ -46,6 +46,10 @@ struct Statistics {
     path_calls: RefCell<Vec<Vec<DiffPair>>>,
     unavailable_trees: std::collections::HashSet<String>,
     preparation: Preparation,
+    native: bool,
+    observed: Option<Vec<Vec<String>>>,
+    lookup_native_context: bool,
+    captured: Cell<Option<u64>>,
 }
 
 impl Statistics {
@@ -162,7 +166,7 @@ impl DiffStatBackend for Statistics {
             return Err(GitLsError::TestFixture("failed comparison".into()));
         }
         Ok(DiffBatch {
-            observed: None,
+            observed: self.observed.clone(),
             stats: if self.short_at == Some(call) {
                 Vec::new()
             } else {
@@ -196,8 +200,28 @@ impl DiffStatBackend for Statistics {
             .unwrap_or_else(|| self.context.get())
     }
 
+    fn supports_observed_diff(&self) -> bool {
+        self.native
+    }
+
+    fn captured_diff_source(&self) -> Option<u64> {
+        self.context.get().and_then(|_| self.captured.get())
+    }
+
+    fn captured_diff_snapshot<'a>(
+        &self,
+        _paths: &'a [String],
+    ) -> Option<crate::backend::DiffContext<'a>> {
+        self.captured
+            .get()
+            .filter(|_| self.lookup_native_context)
+            .map(crate::backend::DiffContext::uniform)
+    }
+
     fn diff_snapshot<'a>(&self, paths: &'a [String]) -> Option<crate::backend::DiffContext<'a>> {
-        let mut context = crate::backend::DiffContext::uniform(self.diff_context(paths)?);
+        let source = self.diff_context(paths);
+        self.captured.set(source);
+        let mut context = crate::backend::DiffContext::uniform(source?);
         context.scope = self.scope.get();
         context.attributes = self
             .attributes
@@ -891,4 +915,51 @@ fn incremental_correction_requires_a_total_in_the_current_scope() {
     assert_eq!(answer.stats[0].added, 2);
     assert_eq!(git.incremental_calls.get(), 0);
     assert_eq!(git.calls.borrow().len(), 2);
+}
+
+#[test]
+fn cold_native_comparisons_use_their_observations_and_only_publish_under_stable_inputs() {
+    for (source, final_context, observation, lookup, retained) in [
+        (Some(1), Some(1), Some(vec![vec!["a".into()]]), true, true),
+        (Some(1), Some(2), Some(vec![vec!["a".into()]]), true, false),
+        (Some(1), None, Some(vec![vec!["a".into()]]), true, false),
+        (Some(1), Some(1), Some(vec![vec!["a".into()]]), false, false),
+        (Some(1), Some(1), Some(vec![]), true, false),
+        (Some(1), Some(1), None, true, false),
+        (None, Some(1), None, true, true),
+    ] {
+        let reports_observations = source.is_some();
+        let missing_report = observation.as_ref().is_none_or(Vec::is_empty);
+        let git = Statistics {
+            native: true,
+            observed: observation,
+            lookup_native_context: lookup,
+            context: Cell::new(source),
+            contexts: RefCell::new(VecDeque::from([Some(1), final_context, Some(1)])),
+            ..Statistics::default()
+        };
+        let session = session(&git, Facts::default());
+        let result = session.diff_stats(&[pair("a")]);
+        if reports_observations && missing_report {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.expect("valid comparison").stats[0].added, 1);
+        }
+        assert_eq!(git.path_calls.borrow().is_empty(), reports_observations);
+        let facts = session.into_facts();
+        assert_eq!(!facts.diff.scopes.is_empty(), retained);
+    }
+}
+
+#[test]
+fn cold_native_comparison_errors_skip_publication() {
+    let git = Statistics {
+        native: true,
+        fail_at: Some(1),
+        ..Statistics::stable()
+    };
+    let session = session(&git, Facts::default());
+    assert!(session.diff_stats(&[pair("a")]).is_err());
+    assert!(git.path_calls.borrow().is_empty());
+    assert!(session.into_facts().diff.scopes.is_empty());
 }

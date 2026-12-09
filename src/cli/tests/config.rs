@@ -289,3 +289,30 @@ fn rejects_invalid_git_ls_config_values_by_key() {
         assert_invalid_config(error, key, value);
     }
 }
+
+#[test]
+fn native_configuration_validates_shadowed_booleans_and_matches_git_coercion() {
+    let file = gix::config::File::try_from(
+        "[git-ls]\nbackend = shell\nverbosity = 1\nlayout = inline\ncache\ndiffStat = -2\ncacheMaintenance =\n",
+    )
+    .expect("configuration");
+    let config = read_native_config(&file).expect("native configuration");
+    assert_eq!(config.backend, Some(Backend::Shell));
+    assert_eq!(config.diff_stat, Some(true));
+    assert_eq!(config.cache, Some(true));
+    assert_eq!(config.cache_maintenance, Some(false));
+    let file = gix::config::File::try_from("[git-ls]\ncache = invalid\ncache = true\n")
+        .expect("configuration");
+    assert!(read_native_config(&file).is_err());
+    let file = gix::config::File::try_from("[git-ls]\nverbosity =\n").expect("configuration");
+    assert_eq!(
+        read_native_config(&file).expect("native configuration"),
+        GitLsConfig::default()
+    );
+}
+
+#[test]
+fn native_configuration_rejects_an_invalid_layout() {
+    let file = gix::config::File::try_from("[git-ls]\nlayout = invalid\n").expect("configuration");
+    assert!(read_native_config(&file).is_err());
+}

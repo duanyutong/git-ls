@@ -59,7 +59,7 @@ Invocation-local protection is neither serialised nor treated as a change in cac
 ## Configuration validity
 
 Numeric statistics ignore audited configuration namespaces governing branch metadata, transport, identity and credential selection, together with the existing application and editor or pager exclusions.
-Git continues to resolve includes, scope precedence and effective values before classification.
+Each backend resolves configuration includes, scope precedence and effective values before classification.
 Unknown configuration remains part of the fingerprint, and meaningful ordering of retained values is preserved.
 Topology continues to use its independent captured branch and upstream inputs.
 

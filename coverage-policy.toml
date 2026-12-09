@@ -60,6 +60,7 @@ boundary = [
   "src/backend/gix/graph.rs",
   "src/backend/gix/grafts.rs",
   "src/backend/gix/diff.rs",
+  "src/backend/gix/config.rs",
   "src/backend/gix/native.rs",
   "src/backend/process.rs",
   "src/main.rs",
