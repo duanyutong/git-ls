@@ -489,3 +489,50 @@ fn dependency_weights_account_for_nested_json_escaping() {
         );
     }
 }
+
+#[test]
+fn active_statistics_displace_inactive_metadata_under_the_entry_limit() {
+    let mut facts = statistics_fixture(60);
+    let stack_metadata = "stack-tip";
+    facts.metadata.insert(
+        stack_metadata.into(),
+        CommitMeta::new(stack_metadata, 0, "Current stack"),
+    );
+    facts.touch_metadata(stack_metadata);
+    for index in 0..3_000 {
+        let oid = format!("{index:040x}");
+        facts.metadata.insert(
+            oid.clone(),
+            CommitMeta::new(oid.clone(), 0, "Archived subject ".repeat(12)),
+        );
+        facts.touch(&oid);
+    }
+    facts.diff.active = facts.diff.scopes[&1]
+        .values
+        .keys()
+        .map(|key| (1, key.clone()))
+        .collect();
+    let fits = |facts: &Facts| crate::cache::encoded_entry_checked("key", facts).is_ok();
+    assert!(!fits(&facts));
+    facts.fit(4_096, &fits);
+    assert!(fits(&facts));
+    assert_eq!(facts.diff.scopes[&1].values.len(), 60);
+    assert!(facts.metadata.contains_key(stack_metadata));
+    assert!(facts.metadata.len() < 3_001);
+    assert!(facts.metadata.len() > 1);
+}
+
+#[test]
+fn count_compaction_retains_metadata_read_for_the_current_stack() {
+    let mut facts = Facts::default();
+    for key in ["active", "recent"] {
+        facts
+            .metadata
+            .insert(key.into(), CommitMeta::new(key, 0, key));
+    }
+    facts.touch_metadata("active");
+    facts.touch("recent");
+    facts.compact(1);
+    assert!(facts.metadata.contains_key("active"));
+    assert!(!facts.recency.contains_key("recent"));
+}

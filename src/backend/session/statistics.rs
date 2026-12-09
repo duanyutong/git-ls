@@ -183,7 +183,7 @@ impl Session<'_> {
         let scope = facts.diff.scopes.entry(context.scope).or_default();
         scope.used = used;
         for (pair, stat) in pairs.iter().zip(&batch.stats) {
-            if scope.values.len() < self.limit
+            if (scope.values.len() < self.limit || scope.values.contains_key(&pair.key()))
                 && let Some(paths) = paths.get(&pair.key())
             {
                 scope.values.insert(

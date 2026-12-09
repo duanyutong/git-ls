@@ -20,6 +20,8 @@ pub(crate) struct Facts {
     clock: u64,
     #[serde(skip)]
     active_trees: HashSet<String>,
+    #[serde(skip)]
+    active_metadata: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -134,8 +136,13 @@ impl DiffFacts {
         self.scopes.retain(|_, scope| !scope.values.is_empty());
     }
 
-    pub(crate) fn compact(&mut self, limit: usize, recency: &HashMap<String, u64>) {
-        retain(&mut self.trees, recency, limit);
+    fn compact(
+        &mut self,
+        limit: usize,
+        recency: &HashMap<String, u64>,
+        active_trees: &HashSet<String>,
+    ) {
+        retain(&mut self.trees, recency, Some(active_trees), limit);
         let mut scopes: Vec<_> = self
             .scopes
             .iter()
@@ -175,13 +182,19 @@ fn dependency_weight(paths: &[String]) -> usize {
     })
 }
 
-fn retain<T>(map: &mut HashMap<String, T>, recency: &HashMap<String, u64>, limit: usize) {
+fn retain<T>(
+    map: &mut HashMap<String, T>,
+    recency: &HashMap<String, u64>,
+    active: Option<&HashSet<String>>,
+    limit: usize,
+) {
     if map.len() <= limit {
         return;
     }
     let mut newest = std::collections::BinaryHeap::new();
     for key in map.keys() {
         newest.push(std::cmp::Reverse((
+            active.is_some_and(|keys| keys.contains(key)),
             recency.get(key).copied().unwrap_or(0),
             key,
         )));
@@ -191,7 +204,7 @@ fn retain<T>(map: &mut HashMap<String, T>, recency: &HashMap<String, u64>, limit
     }
     let retained: std::collections::HashSet<_> = newest
         .into_iter()
-        .map(|std::cmp::Reverse((_, key))| key.clone())
+        .map(|std::cmp::Reverse((_, _, key))| key.clone())
         .collect();
     map.retain(|key, _| retained.contains(key));
 }
@@ -283,7 +296,12 @@ impl Facts {
         self.touch(key);
     }
 
-    /// Preserve graph answers before metadata and optional diff statistics.
+    pub(crate) fn touch_metadata(&mut self, key: &str) {
+        self.active_metadata.insert(key.to_owned());
+        self.touch(key);
+    }
+
+    /// Preserve graph answers and retain the active statistics where the working set fits.
     pub(crate) fn fit(&mut self, limit: usize, fits: &dyn Fn(&Self) -> bool) -> usize {
         self.compact(limit);
         if fits(self) {
@@ -297,7 +315,12 @@ impl Facts {
         while !fits(self) {
             if !self.diff.trees.is_empty() {
                 let tree_limit = self.diff.trees.len() / 2;
-                retain(&mut self.diff.trees, &self.recency, tree_limit);
+                retain(
+                    &mut self.diff.trees,
+                    &self.recency,
+                    Some(&self.active_trees),
+                    tree_limit,
+                );
                 continue;
             }
             if self.metadata.is_empty() {
@@ -307,7 +330,12 @@ impl Facts {
                 self.compact(self.bases.len().max(self.distances.len()) / 2);
             } else {
                 let metadata_limit = self.metadata.len() / 2;
-                retain(&mut self.metadata, &self.recency, metadata_limit);
+                retain(
+                    &mut self.metadata,
+                    &self.recency,
+                    Some(&self.active_metadata),
+                    metadata_limit,
+                );
                 self.compact(limit);
             }
         }
@@ -324,8 +352,10 @@ impl Facts {
         let active = self.diff.active.len();
         if retained < active {
             self.diff.resize_pairs(&order, &mut discarded, active);
-            let reclaimed = self.fit_inactive_trees(fits);
-            if reclaimed > 0 {
+            if let Some(reclaimed) = self
+                .fit_inactive_history(fits, false)
+                .or_else(|| self.fit_inactive_history(fits, true))
+            {
                 return reclaimed;
             }
         }
@@ -334,69 +364,102 @@ impl Facts {
         0
     }
 
-    fn fit_inactive_trees(&mut self, fits: &dyn Fn(&Self) -> bool) -> usize {
-        let mut inactive: Vec<_> = self
+    fn fit_inactive_history(
+        &mut self,
+        fits: &dyn Fn(&Self) -> bool,
+        include_metadata: bool,
+    ) -> Option<usize> {
+        let mut inactive = BTreeMap::new();
+        for (key, tree) in self
             .diff
             .trees
             .extract_if(|key, _| !self.active_trees.contains(key))
-            .map(|(key, tree)| {
+        {
+            inactive.entry(key).or_insert((None, None)).0 = Some(tree);
+        }
+        for (key, meta) in self
+            .metadata
+            .extract_if(|key, _| include_metadata && !self.active_metadata.contains(key))
+        {
+            inactive.entry(key).or_insert((None, None)).1 = Some(meta);
+        }
+        if inactive.is_empty() {
+            return None;
+        }
+        let mut inactive: Vec<_> = inactive
+            .into_iter()
+            .map(|(key, (tree, meta))| {
                 let used = self.recency.get(&key).copied();
-                let other_fact = self.bases.contains_key(&key)
-                    || self.distances.contains_key(&key)
-                    || self.metadata.contains_key(&key);
-                let orphaned = if other_fact {
-                    None
-                } else {
-                    self.recency.remove(&key)
-                };
-                (used, key, tree, orphaned)
+                let orphaned = !self.bases.contains_key(&key)
+                    && !self.distances.contains_key(&key)
+                    && !self.metadata.contains_key(&key)
+                    && !self.diff.trees.contains_key(&key);
+                if orphaned {
+                    self.recency.remove(&key);
+                }
+                (used, key, tree, meta, orphaned)
             })
             .collect();
-        if inactive.is_empty() {
-            return 0;
-        }
         inactive.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
 
-        let mut current = 0usize;
+        let mut current = 0;
         let mut resize = |facts: &mut Self, size: usize| {
-            for (_, key, tree, orphaned) in inactive
+            for (used, key, tree, meta, orphaned) in inactive
                 .iter()
-                .take(current.max(size))
-                .skip(current.min(size))
+                .take(size.max(current))
+                .skip(size.min(current))
             {
                 if size < current {
-                    facts.diff.trees.remove(key);
-                    if orphaned.is_some() {
+                    if tree.is_some() {
+                        facts.diff.trees.remove(key);
+                    }
+                    if meta.is_some() {
+                        facts.metadata.remove(key);
+                    }
+                    if *orphaned {
                         facts.recency.remove(key);
                     }
                 } else {
-                    facts.diff.trees.insert(key.clone(), tree.clone());
-                    if let Some(used) = orphaned {
+                    if let Some(tree) = tree {
+                        facts.diff.trees.insert(key.clone(), tree.clone());
+                    }
+                    if let Some(meta) = meta {
+                        facts.metadata.insert(key.clone(), meta.clone());
+                    }
+                    if *orphaned && let Some(used) = used {
                         facts.recency.insert(key.clone(), *used);
                     }
                 }
             }
             current = size;
         };
-
-        // Keep all mapping history if removing it still cannot save the active comparisons.
         if !fits(self) {
             resize(self, inactive.len());
-            return 0;
+            return None;
         }
         let retained = largest_fitting_prefix(inactive.len(), |size| {
             resize(self, size);
             fits(self)
         });
         resize(self, retained);
-        inactive.len() - retained
+        Some(
+            inactive[retained..]
+                .iter()
+                .filter(|entry| entry.2.is_some())
+                .count(),
+        )
     }
 
     pub(crate) fn compact(&mut self, limit: usize) {
-        retain(&mut self.bases, &self.recency, limit);
-        retain(&mut self.distances, &self.recency, limit);
-        retain(&mut self.metadata, &self.recency, limit);
-        self.diff.compact(limit, &self.recency);
+        retain(&mut self.bases, &self.recency, None, limit);
+        retain(&mut self.distances, &self.recency, None, limit);
+        retain(
+            &mut self.metadata,
+            &self.recency,
+            Some(&self.active_metadata),
+            limit,
+        );
+        self.diff.compact(limit, &self.recency, &self.active_trees);
         self.recency.retain(|key, _| {
             self.bases.contains_key(key)
                 || self.distances.contains_key(key)

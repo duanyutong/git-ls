@@ -50,8 +50,8 @@ Aggregate durations remain inclusive; individual numeric comparisons require ind
 
 Statistics requested by the current invocation take precedence over historical comparisons when applying entry-count and byte limits.
 Byte admission selects a deterministic retained prefix with logarithmically many complete-envelope checks and moves discarded values without repeatedly cloning dependency paths.
-If the active comparisons would otherwise be evicted, admission first checks whether reclaiming inactive commit-to-tree mappings would retain all of them alongside graph and metadata facts.
-It then retains the largest fitting prefix of those historical mappings in recency order and reclaims recency records used solely by evicted mappings.
+If the active comparisons would otherwise be evicted, admission checks whether reclaiming inactive metadata and commit-to-tree mappings permits the current working set to fit alongside graph answers.
+It then retains the largest fitting prefix of inactive history in recency order and reclaims recency records that have no remaining references.
 Diagnostics count the historical mappings reclaimed for active comparisons.
 An oversized current set retains a bounded useful subset; commit-to-tree mappings are trimmed separately when necessary.
 Invocation-local protection is neither serialised nor treated as a change in cached answers.

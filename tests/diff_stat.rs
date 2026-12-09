@@ -878,3 +878,82 @@ fn incremental_subtotals_bypass_pathspec_environment_overrides() {
         );
     }
 }
+
+#[test]
+fn repairs_a_partially_cached_stack_without_recomputing_it_again() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::fmt::Write as _;
+    use std::hash::{Hash as _, Hasher as _};
+
+    let repo = TestRepo::new();
+    let mut base = repo.commit("root");
+    let mut records = String::new();
+    let options = ["-vv", "--no-cache-maintenance"];
+    for layer in 1..=60 {
+        let branch = format!("refs/heads/repair-{layer:02}");
+        writeln!(
+            records,
+            "commit {branch}\ncommitter Fixture <fixture@example.invalid> 1700000000 +0000\ndata 6\nlayer\nfrom {base}\nM 100644 inline entry-{layer:02}\ndata 5\nline\n"
+        ).expect("fixture record");
+        base = branch;
+        if matches!(layer, 36 | 60) {
+            repo.command("git")
+                .args(["fast-import", "--quiet"])
+                .write_stdin(std::mem::take(&mut records))
+                .assert()
+                .success();
+        }
+        if layer == 36 {
+            run(&repo, "gix", &options);
+        }
+    }
+    let file = repo.path().join(".git/git-ls/cache/v1/facts-gix.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).expect("facts entry")).expect("envelope");
+    let mut facts: serde_json::Value =
+        serde_json::from_str(envelope["payload"].as_str().expect("payload")).expect("facts");
+    for index in 0..2850 {
+        let oid = format!("{index:040x}");
+        facts["metadata"][&oid] = serde_json::json!({
+            "oid": oid, "short_oid": "0000000", "subject": "archived subject ".repeat(8),
+            "timestamp": 1_700_000_000,
+        });
+        facts["recency"][&oid] = serde_json::json!(index);
+    }
+    envelope["payload"] = serde_json::json!(facts.to_string());
+    let padding_per_subject = (1024 * 1024 - 1_024 - envelope.to_string().len()) / 2_850;
+    for meta in facts["metadata"]
+        .as_object_mut()
+        .expect("metadata")
+        .values_mut()
+    {
+        if let Some(subject) = meta["subject"]
+            .as_str()
+            .filter(|s| s.starts_with("archived"))
+        {
+            meta["subject"] =
+                serde_json::json!(format!("{subject}{}", "x".repeat(padding_per_subject)));
+        }
+    }
+    let payload = facts.to_string();
+    let mut hasher = DefaultHasher::new();
+    payload.hash(&mut hasher);
+    envelope["checksum"] = serde_json::json!(hasher.finish());
+    envelope["payload"] = serde_json::json!(payload);
+    assert!(envelope.to_string().len() < 1024 * 1024);
+    std::fs::write(file, envelope.to_string()).expect("partial facts");
+
+    let (output, repair) = run(&repo, "gix", &options);
+    assert!(repair.contains("diff_cache_hits=36"), "{repair}");
+    assert!(repair.contains("diff_cache_misses=24"), "{repair}");
+    for _ in 0..2 {
+        let (repeat, debug) = run(&repo, "gix", &options);
+        assert_eq!(repeat, output);
+        assert!(debug.contains("perf cache=hit"), "{debug}");
+        assert!(debug.contains("diff_cache_hits=60"), "{debug}");
+        assert!(debug.contains("persistent_metadata_hits=61"), "{debug}");
+        assert!(!debug.contains("diff_discovery_tree_reads="), "{debug}");
+        assert!(!debug.contains("operation=subprocess_diff "), "{debug}");
+        assert!(!debug.contains("cache_publication=published"), "{debug}");
+    }
+}

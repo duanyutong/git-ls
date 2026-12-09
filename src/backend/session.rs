@@ -147,18 +147,18 @@ impl CommitMetadataBackend for Session<'_> {
         self.inner.cache_commit_metas(oids, cache)?;
         let mut facts = self.facts.borrow_mut();
         for oid in oids {
-            if self.inputs.is_some() && facts.metadata.contains_key(*oid) {
-                facts.touch(oid);
-            }
-            if facts.metadata.len() < self.limit
-                && let Some(meta) = cache.get(*oid)
+            if let Some(meta) = cache.get(*oid)
+                && (facts.metadata.contains_key(*oid) || facts.metadata.len() < self.limit)
             {
-                if !facts.metadata.contains_key(*oid) {
+                if facts
+                    .metadata
+                    .insert((*oid).to_string(), meta.clone())
+                    .is_none()
+                {
                     self.new_facts.set(true);
                 }
-                facts.metadata.insert((*oid).to_string(), meta.clone());
                 if self.inputs.is_some() {
-                    facts.touch(oid);
+                    facts.touch_metadata(oid);
                 }
             }
         }
