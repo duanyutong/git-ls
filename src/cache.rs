@@ -144,8 +144,47 @@ impl Store {
         Some(Self { root })
     }
 
-    pub(crate) fn snapshot_name(key: &str) -> String {
-        format!("snapshot-{:02}.json", hash(&key) % SLOTS)
+    pub(crate) fn snapshot_names(key: &str) -> [String; 2] {
+        let primary = hash(&key) % SLOTS;
+        // Pair adjacent slots while preserving the primary location of existing entries.
+        [primary, primary ^ 1].map(|slot| format!("snapshot-{slot:02}.json"))
+    }
+
+    pub(crate) fn read_snapshot<T: DeserializeOwned>(
+        &self,
+        names: &[String; 2],
+        key: &str,
+    ) -> Option<(usize, T)> {
+        names
+            .iter()
+            .enumerate()
+            .find_map(|(slot, name)| self.read(name, key).map(|value| (slot, value)))
+    }
+
+    pub(crate) fn publish_snapshot<T: Serialize>(
+        &self,
+        names: &[String; 2],
+        key: &str,
+        value: &T,
+    ) -> Option<usize> {
+        let _perf = crate::diagnostics::stage("cache_write");
+        let lock = self.publication_lock(&names[0])?;
+        let slot = self
+            .read_snapshot::<serde::de::IgnoredAny>(names, key)
+            .map_or_else(
+                || {
+                    let [primary, secondary] = names.each_ref().map(|name| {
+                        fs::symlink_metadata(self.root.join(name))
+                            .and_then(|metadata| metadata.modified())
+                            .ok()
+                    });
+                    // A vacant slot takes precedence over the least recently written entry.
+                    usize::from(secondary < primary)
+                },
+                |(slot, _)| slot,
+            );
+        self.publish_locked(&lock, &names[slot], key, value)
+            .then_some(slot)
     }
 
     pub(crate) fn read<T: DeserializeOwned>(&self, name: &str, key: &str) -> Option<T> {
@@ -211,6 +250,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn publish<T: Serialize>(&self, name: &str, key: &str, value: &T) -> bool {
         let _perf = crate::diagnostics::stage("cache_write");
         let Some(lock) = self.publication_lock(name) else {

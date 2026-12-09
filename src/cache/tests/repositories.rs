@@ -4,7 +4,7 @@ use super::*;
 fn publishes_atomically_and_validates_keys_versions_and_checksums() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
-    let name = Store::snapshot_name("key");
+    let [name, _] = Store::snapshot_names("key");
     assert!(store.publish(&name, "key", &vec!["one", "two"]));
     assert_eq!(
         store.read::<Vec<String>>(&name, "key").unwrap(),
@@ -31,6 +31,46 @@ fn publishes_atomically_and_validates_keys_versions_and_checksums() {
         .set_len(ENTRY_LIMIT + 1)
         .unwrap();
     assert_eq!(store.read::<Vec<String>>(&name, "key"), None);
+}
+
+#[test]
+fn colliding_snapshots_coexist_and_replace_the_oldest_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let mut by_primary = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for index in 0..=2 * SLOTS {
+        let key = format!("key-{index}");
+        let [primary, _] = Store::snapshot_names(&key);
+        by_primary.entry(primary).or_default().push(key);
+    }
+    // Among 65 keys, at least three share a primary slot.
+    let keys = by_primary
+        .into_values()
+        .find(|keys| keys.len() >= 3)
+        .unwrap();
+    let (first, second, third) = (&keys[0], &keys[1], &keys[2]);
+    let names = Store::snapshot_names(first);
+    assert_eq!(Store::snapshot_names(second), names);
+    assert_eq!(Store::snapshot_names(third), names);
+
+    assert!(store.publish(&names[0], first, &1));
+    assert_eq!(store.publish_snapshot(&names, second, &2), Some(1));
+    assert_eq!(store.read_snapshot::<u32>(&names, first), Some((0, 1)));
+    assert_eq!(store.read_snapshot::<u32>(&names, second), Some((1, 2)));
+    assert_eq!(store.publish_snapshot(&names, second, &3), Some(1));
+    assert_eq!(store.read_snapshot::<u32>(&names, first), Some((0, 1)));
+    assert_eq!(store.read_snapshot::<u32>(&names, second), Some((1, 3)));
+
+    File::options()
+        .write(true)
+        .open(store.root.join(&names[1]))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(store.publish_snapshot(&names, third, &4), Some(1));
+    assert_eq!(store.read_snapshot::<u32>(&names, first), Some((0, 1)));
+    assert_eq!(store.read_snapshot::<u32>(&names, second), None);
+    assert_eq!(store.read_snapshot::<u32>(&names, third), Some((1, 4)));
 }
 
 #[test]
@@ -109,7 +149,11 @@ fn slot_count_bounds_history_and_unwritable_paths_are_optional() {
     let store = Store::open(directory.path()).unwrap();
     for key in 0..100 {
         let key = key.to_string();
-        assert!(store.publish(&Store::snapshot_name(&key), &key, &key));
+        assert!(
+            store
+                .publish_snapshot(&Store::snapshot_names(&key), &key, &key)
+                .is_some()
+        );
     }
     assert!(fs::read_dir(&store.root).unwrap().count() <= usize::try_from(SLOTS).unwrap() + 1);
     assert!(Store::open(&directory.path().join("missing")).is_none());

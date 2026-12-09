@@ -90,7 +90,8 @@ Worktree markers, ages, ordering, verbosity, layout, and colour are applied afre
 
 Storage uses 32 snapshot slots, two backend-specific fact files, and one temporary publication, each limited to 1 MiB.
 Consequently, admitted data occupies at most 35 MiB, independently of maintenance.
-Slot collisions cause replacement or a cache miss; the complete stored key is always validated.
+Each snapshot key can use either of two paired slots, with vacant slots preferred and the oldest publication replaced when both slots hold other keys.
+The complete stored key is always validated.
 Atomic publication and non-blocking locks permit concurrent worktrees.
 Corrupt, incompatible, oversized, busy, or unavailable entries fall back to computation.
 Configuration or references which change during computation prevent publication.

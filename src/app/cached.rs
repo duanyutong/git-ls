@@ -446,6 +446,32 @@ fn read_facts(store: &Store, name: &str, key: &str, legacy_key: &str, refresh: b
         .unwrap_or_default()
 }
 
+fn load_snapshot(
+    store: &Store,
+    names: &[String; 2],
+    key: &str,
+    refresh: bool,
+) -> (usize, Option<Snapshot>) {
+    if !refresh && let Some((slot, snapshot)) = store.read_snapshot(names, key) {
+        crate::diagnostics::event(format_args!("cache=hit"));
+        return (slot, Some(snapshot));
+    }
+    crate::diagnostics::event(format_args!(
+        "cache={} reason={}",
+        if !refresh && names.iter().any(|name| store.root.join(name).exists()) {
+            "invalid"
+        } else {
+            "miss"
+        },
+        if refresh {
+            "refresh"
+        } else {
+            "absent_or_key_mismatch"
+        }
+    ));
+    (0, None)
+}
+
 pub(super) fn execute_cached<W: Write>(
     raw: &Args,
     args: &RuntimeOptions,
@@ -479,10 +505,8 @@ pub(super) fn execute_cached<W: Write>(
         crate::diagnostics::event(format_args!("cache=bypass reason=unrepresentable_key"));
         return execute(args, git, stdout, environment);
     };
-    let name = Store::snapshot_name(&key);
-    let snapshot: Option<Snapshot> = (!raw.refresh_cache)
-        .then(|| store.read(&name, &key))
-        .flatten();
+    let names = Store::snapshot_names(&key);
+    let (mut slot, snapshot) = load_snapshot(&store, &names, &key, raw.refresh_cache);
     let topology_hit = snapshot.is_some();
     let facts = read_facts(
         &store,
@@ -495,25 +519,11 @@ pub(super) fn execute_cached<W: Write>(
     let session = Session::with_facts(git, inputs.clone(), facts);
     let (main_oid, repository) = mainline_repository(&session, &main_name, &local_oid)?;
     let (analysis, computed, prepared) = if let Some(snapshot) = snapshot {
-        crate::diagnostics::event(format_args!("cache=hit"));
         let mut analysis = snapshot.live(args, repository, &main_oid, &session)?;
         let prepared = hydrate_diff_stats(args, &mut analysis, &session, environment)?;
         let facts = session.has_new_facts().then(|| session.into_facts());
         (analysis, facts, prepared)
     } else {
-        crate::diagnostics::event(format_args!(
-            "cache={} reason={}",
-            if store.root.join(&name).exists() && !raw.refresh_cache {
-                "invalid"
-            } else {
-                "miss"
-            },
-            if raw.refresh_cache {
-                "refresh"
-            } else {
-                "absent_or_key_mismatch"
-            }
-        ));
         let mut analysis = build_analysis(args, &session)?;
         let prepared = hydrate_diff_stats(args, &mut analysis, &session, environment)?;
         (analysis, Some(session.into_facts()), prepared)
@@ -527,7 +537,12 @@ pub(super) fn execute_cached<W: Write>(
             crate::diagnostics::event(format_args!(
                 "cache_publication=skipped reason=unchanged_answers"
             ));
-            crate::cache::maintenance::after_render(&store, false, raw.no_cache_maintenance, &name);
+            crate::cache::maintenance::after_render(
+                &store,
+                false,
+                raw.no_cache_maintenance,
+                &names[slot],
+            );
             return Ok(());
         }
         let validity = revalidate_publication(&context, &inputs, git);
@@ -541,12 +556,22 @@ pub(super) fn execute_cached<W: Write>(
                 encoded,
                 !raw.refresh_cache,
             );
-            if validity.snapshot && !topology_hit {
-                published = store.publish(&name, &key, &Snapshot::neutral(analysis.groups));
+            if validity.snapshot
+                && !topology_hit
+                && let Some(destination) =
+                    store.publish_snapshot(&names, &key, &Snapshot::neutral(analysis.groups))
+            {
+                published = true;
+                slot = destination;
             }
         }
     }
-    crate::cache::maintenance::after_render(&store, published, raw.no_cache_maintenance, &name);
+    crate::cache::maintenance::after_render(
+        &store,
+        published,
+        raw.no_cache_maintenance,
+        &names[slot],
+    );
     Ok(())
 }
 

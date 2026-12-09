@@ -80,7 +80,7 @@ fn repeats_reuse_analysis_and_presentation_remains_live() {
     }
     repo.git(&["checkout", "main"]);
     let (cached, debug) = run(&repo, &[]);
-    assert!(debug.contains("cache=hit"));
+    assert!(debug.contains("cache=hit"), "{debug}");
     assert_eq!(cached, run(&repo, &["--no-cache"]).0);
     repo.git(&["checkout", "--detach", "topic"]);
     assert_eq!(run(&repo, &[]).0, run(&repo, &["--no-cache"]).0);
